@@ -57,18 +57,6 @@ python -m myfs --help
 - Mật khẩu luôn đọc bằng `getpass`, không nhận qua tham số dòng lệnh.
 - Mọi hàm có chú thích rõ ràng (đề bắt buộc). Chỗ nào giản lược so với thiết kế thì ghi chú `GIẢN LƯỢC:` ngay tại đó.
 
-## Đẩy lên GitHub lần đầu
-
-Tạo repo trống trên GitHub (không tick README/.gitignore), rồi:
-
-```bash
-git init
-git add .
-git commit -m "Khung ban đầu: hằng số, tầng mật mã, cấu trúc nhị phân, test"
-git branch -M main
-git remote add origin https://github.com/<TEN-TAI-KHOAN>/<TEN-REPO>.git
-git push -u origin main
-```
 
 ## Ghi chú về định dạng
 
