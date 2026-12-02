@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+
+# Volume MyFS dùng để thử (có thể rất nặng, và chứa dữ liệu mã hóa)
+*.DRI
+*.dri
+*.USB
+*.usb
+
+# Editor / hệ điều hành
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
