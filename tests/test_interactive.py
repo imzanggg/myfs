@@ -1,0 +1,829 @@
+"""Bộ kiểm thử hợp nhất duy nhất cho MyFS (4 tầng + chạy theo tham số + tương tác).
+
+Cấu trúc các tầng tích hợp trong file này:
+    - crypto  (TestCrypto)     : Tầng 1 - Mật mã (KDF, AES-GCM, Padding, SHA-256) [9 test]
+    - structs (TestStructs)    : Tầng 2 - Cấu trúc nhị phân (DRI & USB)            [9 test]
+    - volume  (TestVolume)     : Tầng 3 - Tạo/mở volume & tự phục hồi             [10 test]
+    - cli     (TestCliAndList) : Tầng 4 - Thao tác list_files & Giao diện CLI     [4 test]
+
+Ví dụ sử dụng:
+    python tests/test_interactive.py -help                     # xem hướng dẫn & menu tham số
+    python tests/test_interactive.py                           # chạy tất cả các tầng + bảng tổng hợp
+    python tests/test_interactive.py --suite all -q            # chạy tất cả (gọn) + bảng tổng hợp
+    python tests/test_interactive.py --suite volume            # chỉ chạy 1 tầng
+    python tests/test_interactive.py --suite crypto cli        # chạy nhiều tầng được chọn
+    python tests/test_interactive.py --suite all -k tamper     # lọc các test có từ khóa 'tamper'
+    python tests/test_interactive.py --list-tests              # liệt kê toàn bộ test từng tầng
+    python tests/test_interactive.py --interactive             # mở menu tương tác
+    python -m pytest                                           # chạy toàn bộ 32 test qua pytest chuẩn
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import getpass
+import os
+import struct
+import sys
+import time
+
+import pytest
+
+_THIS_FILE = os.path.abspath(__file__)
+_TESTS_DIR = os.path.dirname(_THIS_FILE)
+_SRC_DIR = os.path.abspath(os.path.join(_TESTS_DIR, "..", "src"))
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+from myfs import cli
+from myfs import constants as C
+from myfs.crypto_layer import (
+    DEFAULT_ARGON2ID,
+    DEFAULT_PBKDF2,
+    KdfParams,
+    add_random_padding,
+    check_equal,
+    decrypt,
+    derive_keys,
+    encrypt,
+    random_bytes,
+    sha256,
+    strip_padding,
+)
+from myfs.errors import FormatError, IntegrityError, LimitError, MyFSError, WrongPasswordError
+from myfs.operations import list_files
+from myfs.structs import (
+    FullEntry,
+    Header,
+    PublicEntry,
+    UsbInner,
+    align_up,
+    pack_public_table,
+    pack_usb_plain,
+    unpack_public_table,
+    unpack_usb_plain,
+)
+from myfs.volume import create_volume, open_volume
+
+# Số vòng lặp nhỏ để các test KDF chạy nhanh; giá trị thật dùng DEFAULT_PBKDF2.
+FAST = KdfParams(C.KDF_PBKDF2, 1000)
+
+
+# ===========================================================================
+# TẦNG 1: MẬT MÃ (crypto_layer)
+# ===========================================================================
+class TestCrypto:
+    def test_derive_keys_deterministic_and_salt_dependent(self):
+        salt = random_bytes(16)
+        k1, c1 = derive_keys("mật khẩu", salt, FAST)
+        k2, c2 = derive_keys("mật khẩu", salt, FAST)
+        assert (k1, c1) == (k2, c2)
+        k3, c3 = derive_keys("mật khẩu", random_bytes(16), FAST)
+        assert k1 != k3 and c1 != c3
+        assert k1 != c1 and len(k1) == len(c1) == 32
+
+    def test_wrong_password_changes_check(self):
+        salt = random_bytes(16)
+        _, good = derive_keys("đúng", salt, FAST)
+        _, bad = derive_keys("sai", salt, FAST)
+        assert check_equal(good, good)
+        assert not check_equal(good, bad)
+
+    def test_password_normalization_nfc(self):
+        salt = random_bytes(16)
+        composed = "\u00e9"      # é dạng dựng sẵn
+        decomposed = "e\u0301"   # e + dấu sắc
+        assert derive_keys(composed, salt, FAST) == derive_keys(decomposed, salt, FAST)
+
+    def test_encrypt_decrypt_roundtrip(self):
+        key = random_bytes(32)
+        iv, blob = encrypt(key, b"noi dung bi mat")
+        assert len(iv) == 16 and iv[12:] == bytes(4)
+        assert decrypt(key, iv, blob) == b"noi dung bi mat"
+
+    def test_same_input_gives_different_ciphertext(self):
+        key = random_bytes(32)
+        iv1, b1 = encrypt(key, b"abc")
+        iv2, b2 = encrypt(key, b"abc")
+        assert iv1 != iv2 and b1 != b2
+
+    def test_tamper_and_wrong_key_detected(self):
+        key = random_bytes(32)
+        iv, blob = encrypt(key, b"du lieu")
+        tampered = bytearray(blob)
+        tampered[0] ^= 1
+        with pytest.raises(IntegrityError):
+            decrypt(key, iv, bytes(tampered))
+        with pytest.raises(IntegrityError):
+            decrypt(random_bytes(32), iv, blob)
+
+    def test_padding_varies_and_strips(self):
+        data = b"x" * 100
+        lengths = {len(add_random_padding(data)) for _ in range(30)}
+        assert len(lengths) > 1
+        padded = add_random_padding(data)
+        assert strip_padding(padded, 100) == data
+        with pytest.raises(IntegrityError):
+            strip_padding(b"abc", 10)
+
+    def test_sha256_known_value(self):
+        assert sha256(b"").hex() == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    def test_argon2id_if_available(self):
+        pytest.importorskip("argon2")
+        params = KdfParams(C.KDF_ARGON2ID, 1, 1024, 1)
+        salt = random_bytes(16)
+        assert derive_keys("pw", salt, params) == derive_keys("pw", salt, params)
+
+
+# ===========================================================================
+# TẦNG 2: CẤU TRÚC NHỊ PHÂN (structs)
+# ===========================================================================
+class TestStructs:
+    def test_struct_sizes(self):
+        assert struct.calcsize(C.HEADER_FMT) == 512
+        assert struct.calcsize(C.PUBLIC_ENTRY_FMT) == 32
+        assert struct.calcsize(C.FULL_ENTRY_FMT) == 1024
+        assert struct.calcsize(C.USB_INNER_HEADER_FMT) == 80
+
+    def test_layout_numbers(self):
+        assert C.USB_PLAIN_SIZE == 130128
+        assert C.USB_TOTAL_SIZE == 130164
+        assert C.DATA_REGION_OFFSET == 512 + 4096 + 512 + 4096
+
+    def test_header_roundtrip(self):
+        h = Header(
+            volume_id=bytes(range(16)),
+            volume_salt=bytes(range(16, 32)),
+            password_check=bytes(range(32)),
+            kdf_id=1,
+            kdf_param1=600_000,
+        )
+        raw = h.pack()
+        assert len(raw) == 512
+        assert raw[:4] == b"MYFS"
+        assert Header.unpack(raw) == h
+
+    def test_header_bad_magic(self):
+        raw = bytearray(Header(bytes(16), bytes(16), bytes(32)).pack())
+        raw[:4] = b"XXXX"
+        with pytest.raises(FormatError):
+            Header.unpack(bytes(raw))
+
+    def test_public_table_roundtrip(self):
+        entries = [PublicEntry() for _ in range(C.MAX_FILES)]
+        entries[3] = PublicEntry(C.STATE_USED, 1024, 777)
+        raw = pack_public_table(entries)
+        assert len(raw) == C.PUBLIC_TABLE_SIZE
+        assert unpack_public_table(raw) == entries
+
+    def test_full_entry_roundtrip_vietnamese(self):
+        e = FullEntry(
+            state=C.STATE_USED,
+            protection_mode=2,
+            attributes=32,
+            data_offset=512,
+            stored_size=1234,
+            original_size=1000,
+            created_time=1_700_000_000_000_000_000,
+            modified_time=-5,
+            accessed_time=0,
+            file_salt=bytes(range(16)),
+            file_iv=bytes(range(16)),
+            file_password_check=bytes(32),
+            content_hash=bytes(range(32)),
+            file_name="báo cáo đồ án.docx",
+            original_path="D:\\Học tập\\An toàn thông tin\\",
+        )
+        raw = e.pack()
+        assert len(raw) == 1024
+        assert FullEntry.unpack(raw) == e
+
+    def test_full_entry_name_too_long(self):
+        with pytest.raises(LimitError):
+            FullEntry(file_name="a" * 256).pack()
+        with pytest.raises(LimitError):
+            FullEntry(original_path="a" * 512).pack()
+
+    def test_usb_plain_roundtrip(self):
+        inner = UsbInner(volume_id=bytes(range(16)))
+        entries = [FullEntry() for _ in range(C.MAX_FILES)]
+        entries[0] = FullEntry(state=C.STATE_USED, file_name="a.txt")
+        raw = pack_usb_plain(inner, entries)
+        assert len(raw) == C.USB_PLAIN_SIZE
+        inner2, entries2 = unpack_usb_plain(raw)
+        assert inner2 == inner and entries2 == entries
+
+    def test_align_up(self):
+        assert align_up(0) == 0
+        assert align_up(1) == 512
+        assert align_up(512) == 512
+        assert align_up(513) == 1024
+
+
+# ===========================================================================
+# TẦNG 3: QUẢN LÝ VOLUME & PHỤC HỒI (volume)
+# ===========================================================================
+class TestVolume:
+    def test_create_and_open_volume_roundtrip(self, tmp_path):
+        dri = tmp_path / "MyFS.DRI"
+        usb = tmp_path / "MyFS.USB"
+
+        create_volume(str(dri), str(usb), "mat_khau_manh", kdf=FAST)
+
+        assert dri.stat().st_size == C.DATA_REGION_OFFSET
+        assert usb.stat().st_size == C.USB_TOTAL_SIZE
+
+        vol = open_volume(str(dri), str(usb), "mat_khau_manh")
+        assert len(vol.public_entries) == C.MAX_FILES
+        assert len(vol.full_entries) == C.MAX_FILES
+        assert all(e.state == C.STATE_EMPTY for e in vol.public_entries)
+        assert all(e.state == C.STATE_EMPTY for e in vol.full_entries)
+
+    def test_open_wrong_password(self, tmp_path):
+        dri = tmp_path / "MyFS.DRI"
+        usb = tmp_path / "MyFS.USB"
+        create_volume(str(dri), str(usb), "dung", kdf=FAST)
+
+        with pytest.raises(WrongPasswordError):
+            open_volume(str(dri), str(usb), "sai")
+
+    def test_open_machine_mismatch(self, tmp_path):
+        dri = tmp_path / "MyFS.DRI"
+        usb = tmp_path / "MyFS.USB"
+        create_volume(str(dri), str(usb), "pw", kdf=FAST, machine_id_hash=b"\x11" * 32)
+
+        with pytest.raises(MyFSError):
+            open_volume(str(dri), str(usb), "pw", verify_machine=True, machine_id_hash=b"\x22" * 32)
+
+        vol = open_volume(str(dri), str(usb), "pw", verify_machine=False)
+        assert vol.machine_id_hash == b"\x11" * 32
+
+    def test_usb_tamper_detected(self, tmp_path):
+        dri = tmp_path / "MyFS.DRI"
+        usb = tmp_path / "MyFS.USB"
+        create_volume(str(dri), str(usb), "pw", kdf=FAST)
+
+        data = bytearray(usb.read_bytes())
+        data[50] ^= 0xFF
+        usb.write_bytes(bytes(data))
+
+        with pytest.raises(IntegrityError):
+            open_volume(str(dri), str(usb), "pw")
+
+    def test_primary_header_corrupted_recovers_from_backup(self, tmp_path):
+        dri = tmp_path / "MyFS.DRI"
+        usb = tmp_path / "MyFS.USB"
+        create_volume(str(dri), str(usb), "pw", kdf=FAST)
+
+        original_dri = dri.read_bytes()
+        corrupted = bytearray(original_dri)
+        corrupted[0:4] = b"XXXX"
+        dri.write_bytes(bytes(corrupted))
+
+        vol = open_volume(str(dri), str(usb), "pw")
+        assert vol.header.volume_id == original_dri[8:24]
+        assert dri.read_bytes()[:C.HEADER_SIZE] == original_dri[:C.HEADER_SIZE]
+
+    def test_both_headers_corrupted_raises_integrity_error(self, tmp_path):
+        dri = tmp_path / "MyFS.DRI"
+        usb = tmp_path / "MyFS.USB"
+        create_volume(str(dri), str(usb), "pw", kdf=FAST)
+
+        corrupted = bytearray(dri.read_bytes())
+        corrupted[200] ^= 0x01
+        corrupted[C.BACKUP_HEADER_OFFSET + 200] ^= 0x01
+        dri.write_bytes(bytes(corrupted))
+
+        with pytest.raises(IntegrityError):
+            open_volume(str(dri), str(usb), "pw")
+
+    def test_public_table_mismatch_usb_wins_and_repairs_dri(self, tmp_path):
+        dri = tmp_path / "MyFS.DRI"
+        usb = tmp_path / "MyFS.USB"
+        create_volume(str(dri), str(usb), "pw", kdf=FAST)
+
+        fake_entries = [PublicEntry() for _ in range(C.MAX_FILES)]
+        fake_entries[0] = PublicEntry(C.STATE_USED, 0, 1234)
+        fake_table = pack_public_table(fake_entries)
+
+        dri_bytes = bytearray(dri.read_bytes())
+        dri_bytes[C.PUBLIC_TABLE_OFFSET : C.PUBLIC_TABLE_OFFSET + C.PUBLIC_TABLE_SIZE] = fake_table
+        dri.write_bytes(bytes(dri_bytes))
+
+        vol = open_volume(str(dri), str(usb), "pw")
+        assert vol.public_entries[0].state == C.STATE_EMPTY
+
+        repaired_dri = dri.read_bytes()
+        expected_empty = pack_public_table([PublicEntry() for _ in range(C.MAX_FILES)])
+        assert repaired_dri[C.PUBLIC_TABLE_OFFSET : C.PUBLIC_TABLE_OFFSET + C.PUBLIC_TABLE_SIZE] == expected_empty
+        assert repaired_dri[C.BACKUP_TABLE_OFFSET : C.BACKUP_TABLE_OFFSET + C.PUBLIC_TABLE_SIZE] == expected_empty
+
+    def test_save_usb_changes_iv_every_time(self, tmp_path):
+        dri = tmp_path / "MyFS.DRI"
+        usb = tmp_path / "MyFS.USB"
+        create_volume(str(dri), str(usb), "pw", kdf=FAST)
+
+        iv_before = usb.read_bytes()[4:20]
+        vol = open_volume(str(dri), str(usb), "pw")
+        vol.save_usb()
+        iv_after = usb.read_bytes()[4:20]
+
+        assert iv_before != iv_after
+        assert usb.stat().st_size == C.USB_TOTAL_SIZE
+
+    def test_mismatched_dri_and_usb_pair(self, tmp_path):
+        dri1, usb1 = tmp_path / "1.DRI", tmp_path / "1.USB"
+        dri2, usb2 = tmp_path / "2.DRI", tmp_path / "2.USB"
+        create_volume(str(dri1), str(usb1), "pw", kdf=FAST)
+        create_volume(str(dri2), str(usb2), "pw", kdf=FAST)
+
+        with pytest.raises(IntegrityError):
+            open_volume(str(dri1), str(usb2), "pw")
+
+    def test_usb_bad_magic(self, tmp_path):
+        dri = tmp_path / "MyFS.DRI"
+        usb = tmp_path / "MyFS.USB"
+        create_volume(str(dri), str(usb), "pw", kdf=FAST)
+
+        bad_usb = bytearray(usb.read_bytes())
+        bad_usb[:4] = b"NOPE"
+        usb.write_bytes(bytes(bad_usb))
+
+        with pytest.raises(FormatError):
+            open_volume(str(dri), str(usb), "pw")
+
+
+# ===========================================================================
+# TẦNG 4: THAO TÁC FILE & GIAO DIỆN CLI (operations + cli)
+# ===========================================================================
+class TestCliAndList:
+    def test_list_files_filters_only_used_entries(self, tmp_path):
+        dri = tmp_path / "MyFS.DRI"
+        usb = tmp_path / "MyFS.USB"
+        create_volume(str(dri), str(usb), "pw", kdf=FAST)
+
+        vol = open_volume(str(dri), str(usb), "pw")
+        assert list_files(vol) == []
+
+        vol.full_entries[0] = FullEntry(
+            state=C.STATE_USED,
+            protection_mode=C.MODE_FILE_KEY,
+            original_size=1234,
+            stored_size=1300,
+            modified_time=1_700_000_000_000_000_000,
+            file_name="bao_cao.pdf",
+            original_path=r"C:\Docs",
+        )
+        vol.full_entries[1] = FullEntry(state=C.STATE_DELETED, file_name="da_xoa.txt")
+        vol.save_usb()
+        vol.close()
+
+        vol2 = open_volume(str(dri), str(usb), "pw")
+        items = list_files(vol2)
+        vol2.close()
+
+        assert len(items) == 1
+        assert items[0]["index"] == 0
+        assert items[0]["file_name"] == "bao_cao.pdf"
+        assert items[0]["original_size"] == 1234
+        assert items[0]["protection_mode"] == C.MODE_FILE_KEY
+        assert items[0]["original_path"] == r"C:\Docs"
+
+    def test_cli_create_and_list(self, tmp_path, monkeypatch, capsys):
+        dri = tmp_path / "MyFS.DRI"
+        usb = tmp_path / "MyFS.USB"
+
+        passwords = iter(["matkhau123", "matkhau123", "matkhau123"])
+        monkeypatch.setattr(getpass, "getpass", lambda _prompt="": next(passwords))
+
+        rc_create = cli.main(["create", "--dri", str(dri), "--usb", str(usb)])
+        assert rc_create == 0
+        assert dri.is_file() and usb.is_file()
+
+        rc_list = cli.main(["list", "--dri", str(dri), "--usb", str(usb)])
+        assert rc_list == 0
+        assert "Volume chưa có tập tin nào" in capsys.readouterr().out
+
+    def test_cli_create_password_mismatch(self, tmp_path, monkeypatch, capsys):
+        dri = tmp_path / "MyFS.DRI"
+        usb = tmp_path / "MyFS.USB"
+
+        passwords = iter(["matkhau1", "matkhau2"])
+        monkeypatch.setattr(getpass, "getpass", lambda _prompt="": next(passwords))
+
+        rc = cli.main(["create", "--dri", str(dri), "--usb", str(usb)])
+        assert rc == 1
+        assert "không khớp" in capsys.readouterr().err
+        assert not dri.exists() and not usb.exists()
+
+    def test_cli_not_implemented_handling(self, tmp_path, monkeypatch, capsys):
+        dri = tmp_path / "MyFS.DRI"
+        usb = tmp_path / "MyFS.USB"
+        create_volume(str(dri), str(usb), "pw", kdf=FAST)
+
+        dummy = tmp_path / "a.txt"
+        dummy.write_text("hello", encoding="utf-8")
+
+        def _stub(*_args, **_kwargs):
+            raise NotImplementedError("chưa cài đặt")
+
+        monkeypatch.setattr(cli, "import_file", _stub)
+        monkeypatch.setattr(getpass, "getpass", lambda _prompt="": "pw")
+
+        rc = cli.main(["import", "--dri", str(dri), "--usb", str(usb), str(dummy)])
+        assert rc == 2
+        assert "[chưa làm]" in capsys.readouterr().err
+
+
+# ===========================================================================
+# TRÌNH ĐIỀU PHỐI CHẠY TEST THEO TẦNG & BÁO CÁO TỔNG HỢP
+# ===========================================================================
+@dataclass(frozen=True)
+class LayerSpec:
+    """Mô tả một tầng kiểm thử bên trong file này."""
+
+    key: str
+    title: str
+    class_name: str
+
+
+LAYERS: tuple[LayerSpec, ...] = (
+    LayerSpec("crypto", "Mật mã (KDF, AES-GCM, Padding, SHA-256)", "TestCrypto"),
+    LayerSpec("structs", "Cấu trúc nhị phân (DRI & USB)", "TestStructs"),
+    LayerSpec("volume", "Quản lý Volume & Tự phục hồi", "TestVolume"),
+    LayerSpec("cli", "Thao tác list_files & Giao diện CLI", "TestCliAndList"),
+)
+LAYER_BY_KEY: dict[str, LayerSpec] = {layer.key: layer for layer in LAYERS}
+
+
+class _LayerStatsPlugin:
+    """Plugin pytest dùng để đếm chính xác số test pass/fail/skip của từng tầng."""
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+        self.skipped = 0
+        self.errors = 0
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        if report.when == "call":
+            if report.passed:
+                self.passed += 1
+            elif report.failed:
+                self.failed += 1
+            elif report.skipped:
+                self.skipped += 1
+        elif report.when in ("setup", "teardown"):
+            if report.failed:
+                self.errors += 1
+            elif report.skipped and report.when == "setup":
+                self.skipped += 1
+
+
+@dataclass
+class LayerResult:
+    """Kết quả chạy kiểm thử của một tầng."""
+
+    layer: LayerSpec
+    passed: int = 0
+    failed: int = 0
+    skipped: int = 0
+    errors: int = 0
+    duration: float = 0.0
+    exit_code: int = 0
+
+    @property
+    def total(self) -> int:
+        return self.passed + self.failed + self.skipped + self.errors
+
+    @property
+    def status(self) -> str:
+        if self.exit_code == 5 and self.total == 0:
+            return "NO_MATCH"
+        if self.failed == 0 and self.errors == 0 and self.exit_code == 0:
+            return "PASS"
+        return "FAIL"
+
+
+def _resolve_layers(suites: list[str]) -> list[LayerSpec]:
+    """Chuyển danh sách --suite thành danh sách tầng không trùng lặp."""
+    if not suites or "all" in suites:
+        return list(LAYERS)
+    selected: list[LayerSpec] = []
+    seen: set[str] = set()
+    for key in suites:
+        if key not in seen:
+            selected.append(LAYER_BY_KEY[key])
+            seen.add(key)
+    return selected
+
+
+def run_layers(
+    suites: list[str],
+    keyword: str | None = None,
+    quiet: bool = False,
+    collect_only: bool = False,
+) -> int:
+    """Chạy lần lượt từng tầng được chọn, in kết quả từng tầng rồi in tổng kết."""
+    selected_layers = _resolve_layers(suites)
+    results: list[LayerResult] = []
+
+    for idx, layer in enumerate(selected_layers, start=1):
+        print("\n" + "=" * 78)
+        print(f"[TẦNG {idx}/{len(selected_layers)}: {layer.key.upper()}] {layer.title} ({layer.class_name})")
+        print("=" * 78)
+
+        node_target = f"{_THIS_FILE}::{layer.class_name}"
+        stats = _LayerStatsPlugin()
+        pytest_args = [node_target, "--no-header"]
+        if quiet:
+            pytest_args.extend(["-q", "--tb=short"])
+        else:
+            pytest_args.append("-v")
+        if keyword:
+            pytest_args.extend(["-k", keyword])
+        if collect_only:
+            pytest_args.append("--collect-only")
+
+        start = time.perf_counter()
+        exit_code = int(pytest.main(pytest_args, plugins=[stats]))
+        elapsed = time.perf_counter() - start
+
+        res = LayerResult(
+            layer=layer,
+            passed=stats.passed,
+            failed=stats.failed,
+            skipped=stats.skipped,
+            errors=stats.errors,
+            duration=elapsed,
+            exit_code=exit_code,
+        )
+        results.append(res)
+
+        if not collect_only:
+            print(
+                f"--> Kết quả tầng [{layer.key}]: {res.status} | "
+                f"pass={res.passed}, fail={res.failed}, skip={res.skipped}, err={res.errors} "
+                f"({res.duration:.2f}s)"
+            )
+
+    if collect_only:
+        return 0 if all(r.exit_code in (0, 5) for r in results) else 1
+
+    print("\n" + "=" * 86)
+    print("TỔNG HỢP KẾT QUẢ KIỂM THỬ TỪNG TẦNG")
+    print("=" * 86)
+    print(f"{'Tầng':<9} {'Lớp test':<18} {'Pass':>5} {'Fail':>5} {'Skip':>5} {'Err':>4} {'TG(s)':>7}  {'Kết quả'}")
+    print("-" * 86)
+
+    for r in results:
+        print(
+            f"{r.layer.key:<9} "
+            f"{r.layer.class_name:<18} "
+            f"{r.passed:>5} "
+            f"{r.failed:>5} "
+            f"{r.skipped:>5} "
+            f"{r.errors:>4} "
+            f"{r.duration:>7.2f}  "
+            f"{r.status}"
+        )
+
+    total_pass = sum(r.passed for r in results)
+    total_fail = sum(r.failed for r in results)
+    total_skip = sum(r.skipped for r in results)
+    total_err = sum(r.errors for r in results)
+    total_time = sum(r.duration for r in results)
+    passed_layers = sum(1 for r in results if r.status == "PASS")
+    any_failure = any(r.status == "FAIL" for r in results)
+    total_ran = total_pass + total_fail + total_err
+
+    if any_failure:
+        overall_status = "KHÔNG ĐẠT (FAIL)"
+        final_code = 1
+    elif total_ran == 0 and total_skip == 0:
+        overall_status = "KHÔNG CÓ TEST NÀO KHỚP"
+        final_code = 5
+    else:
+        overall_status = "ĐẠT (PASS)"
+        final_code = 0
+
+    print("-" * 86)
+    print(
+        f"KẾT QUẢ TỔNG QUÁT: {overall_status} | "
+        f"Tầng đạt: {passed_layers}/{len(results)} | "
+        f"Test: {total_pass} passed, {total_fail} failed, {total_skip} skipped, {total_err} error | "
+        f"Tổng TG: {total_time:.2f}s"
+    )
+    print("=" * 86)
+    return final_code
+
+
+def _resolve_password(password_arg: str | None, prompt: str) -> str:
+    """Lấy mật khẩu từ tham số (nếu có) hoặc hỏi ẩn qua getpass."""
+    if password_arg is not None:
+        return password_arg
+    return getpass.getpass(prompt)
+
+
+def run_demo_create(args: argparse.Namespace) -> int:
+    """Tạo thử volume theo tham số người test truyền vào."""
+    pw = _resolve_password(args.password, "Nhập mật khẩu volume mới: ")
+    kdf: KdfParams = DEFAULT_PBKDF2 if args.kdf == "pbkdf2" else DEFAULT_ARGON2ID
+    if args.fast:
+        kdf = KdfParams(C.KDF_PBKDF2, 1000)
+
+    create_volume(args.dri, args.usb, pw, kdf=kdf)
+    print("[OK] Đã tạo volume:")
+    print(f"  DRI: {args.dri} ({os.path.getsize(args.dri)} byte)")
+    print(f"  USB: {args.usb} ({os.path.getsize(args.usb)} byte)")
+    return 0
+
+
+def run_demo_open(args: argparse.Namespace) -> int:
+    """Mở thử volume, kiểm tra chéo và in thông tin header + danh sách file."""
+    pw = _resolve_password(args.password, "Nhập mật khẩu volume: ")
+    vol = open_volume(args.dri, args.usb, pw, verify_machine=args.verify_machine)
+    try:
+        items = list_files(vol)
+        print("[OK] Mở volume thành công!")
+        print(f"  Volume ID     : {vol.header.volume_id.hex()}")
+        print(f"  KDF ID        : {vol.header.kdf_id} (param1={vol.header.kdf_param1})")
+        print(f"  Số file dùng  : {len(items)} / {C.MAX_FILES}")
+        for item in items:
+            print(
+                f"    - [{item['index']}] {item['file_name']} "
+                f"({item['original_size']} byte, mode={item['protection_mode']})"
+            )
+    finally:
+        vol.close()
+    return 0
+
+
+def run_corrupt_header(args: argparse.Namespace) -> int:
+    """Phá hỏng 4 byte magic ở header chính của DRI để kiểm chứng tự phục hồi từ bản sao."""
+    with open(args.dri, "r+b") as f:
+        f.seek(0)
+        f.write(b"XXXX")
+    print(f"[TEST] Đã ghi đè magic ở header chính của {args.dri} thành b'XXXX'.")
+    print("       Hãy chạy lại '--mode demo-open' để kiểm tra tự phục hồi từ bản sao header.")
+    return 0
+
+
+def run_corrupt_table(args: argparse.Namespace) -> int:
+    """Làm lệch mục 0 trong bảng công khai của DRI để kiểm chứng quy tắc 'USB thắng'."""
+    fake_entries = [PublicEntry() for _ in range(C.MAX_FILES)]
+    fake_entries[0] = PublicEntry(state=1, data_offset=0, stored_size=9999)
+    fake_table = pack_public_table(fake_entries)
+    with open(args.dri, "r+b") as f:
+        f.seek(C.PUBLIC_TABLE_OFFSET)
+        f.write(fake_table)
+    print(f"[TEST] Đã làm lệch bảng công khai trong {args.dri}.")
+    print("       Hãy chạy lại '--mode demo-open' để kiểm tra USB tự sửa lại bảng DRI.")
+    return 0
+
+
+def run_interactive_menu() -> int:
+    """Menu tương tác cho người test chọn tầng kiểm thử hoặc thao tác thủ công."""
+    while True:
+        print("\n=== MYFS TEST INTERACTIVE ===")
+        print("1. Chạy TẤT CẢ các tầng (kèm báo cáo từng tầng & tổng quát)")
+        print("2. Chọn một hoặc nhiều tầng (crypto / structs / volume / cli)")
+        print("3. Tạo volume kiểm thử (create_volume)")
+        print("4. Mở volume & kiểm tra chéo (open_volume)")
+        print("5. Phá thử header chính DRI để test tự phục hồi")
+        print("6. Làm lệch bảng công khai DRI để test 'USB thắng'")
+        print("0. Thoát")
+        choice = input("Chọn chức năng [0-6]: ").strip()
+
+        if choice == "0":
+            return 0
+        if choice == "1":
+            run_layers(["all"])
+        elif choice == "2":
+            raw = input("Nhập các tầng cách nhau bởi dấu cách (vd: volume cli): ").strip().lower()
+            parts = raw.split()
+            if not parts or any(p not in LAYER_BY_KEY for p in parts):
+                print(f"Tầng không hợp lệ. Các tầng hợp lệ: {', '.join(LAYER_BY_KEY)}")
+                continue
+            kw = input("Lọc theo tên test (-k, bỏ trống nếu chạy hết): ").strip() or None
+            run_layers(parts, keyword=kw)
+        elif choice in {"3", "4", "5", "6"}:
+            dri = input(f"Đường dẫn DRI [{C.DEFAULT_DRI_NAME}]: ").strip() or C.DEFAULT_DRI_NAME
+            usb = input(f"Đường dẫn USB [{C.DEFAULT_USB_NAME}]: ").strip() or C.DEFAULT_USB_NAME
+            ns = argparse.Namespace(
+                dri=dri,
+                usb=usb,
+                password=None,
+                kdf="pbkdf2",
+                fast=False,
+                verify_machine=False,
+            )
+            try:
+                if choice == "3":
+                    run_demo_create(ns)
+                elif choice == "4":
+                    run_demo_open(ns)
+                elif choice == "5":
+                    run_corrupt_header(ns)
+                elif choice == "6":
+                    run_corrupt_table(ns)
+            except (MyFSError, ValueError, OSError) as exc:
+                print(f"[LỖI] {exc}")
+        else:
+            print("Lựa chọn không hợp lệ.")
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    epilog = """
+MENU LỰA CHỌN NHANH & VÍ DỤ:
+  Các tầng (--suite):
+    all      : Chạy toàn bộ 4 tầng (32 test) rồi in báo cáo từng tầng & tổng quát
+    crypto   : Tầng 1 - Mật mã (9 test)
+    structs  : Tầng 2 - Cấu trúc nhị phân DRI & USB (9 test)
+    volume   : Tầng 3 - Tạo/mở volume, mật khẩu, tự phục hồi DRI-USB (10 test)
+    cli      : Tầng 4 - Liệt kê file & Giao diện CLI (4 test)
+
+  Ví dụ lệnh:
+    python tests/test_interactive.py -help
+    python tests/test_interactive.py --suite all
+    python tests/test_interactive.py --suite all -q
+    python tests/test_interactive.py --suite volume
+    python tests/test_interactive.py --suite crypto volume
+    python tests/test_interactive.py --suite all -k wrong_password
+    python tests/test_interactive.py --list-tests
+    python tests/test_interactive.py --interactive
+    python tests/test_interactive.py --mode demo-create --dri demo.dri --usb demo.usb
+    python tests/test_interactive.py --mode demo-open --dri demo.dri --usb demo.usb
+"""
+    parser = argparse.ArgumentParser(
+        prog="test_interactive.py",
+        description="Bộ kiểm thử hợp nhất MyFS - chạy theo từng tầng hoặc tất cả các tầng.",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--suite",
+        nargs="+",
+        choices=["all", *LAYER_BY_KEY.keys()],
+        default=["all"],
+        help="chọn 1 hay nhiều tầng cần chạy (mặc định: all)",
+    )
+    parser.add_argument("-k", "--keyword", default=None, help="lọc tên test theo từ khóa pytest")
+    parser.add_argument("-q", "--quiet", action="store_true", help="thu gọn log pytest, giữ bảng tổng hợp")
+    parser.add_argument("--list-tests", action="store_true", help="liệt kê danh sách test từng tầng")
+    parser.add_argument(
+        "--interactive",
+        action="store_true",
+        help="mở menu tương tác để chọn tầng hoặc kiểm thử thủ công",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["pytest", "demo-create", "demo-open", "corrupt-header", "corrupt-table"],
+        default="pytest",
+        help="chế độ chạy (mặc định: pytest)",
+    )
+    parser.add_argument("--dri", default=C.DEFAULT_DRI_NAME, help="đường dẫn file MyFS.DRI")
+    parser.add_argument("--usb", default=C.DEFAULT_USB_NAME, help="đường dẫn file MyFS.USB")
+    parser.add_argument("--password", default=None, help="mật khẩu test (bỏ trống sẽ hỏi qua getpass)")
+    parser.add_argument("--kdf", choices=["pbkdf2", "argon2"], default="pbkdf2", help="thuật toán KDF")
+    parser.add_argument("--fast", action="store_true", help="dùng KDF nhẹ 1000 vòng khi demo nhanh")
+    parser.add_argument(
+        "--verify-machine",
+        action="store_true",
+        help="bật kiểm tra đúng máy tạo volume khi chạy demo-open",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    # Hỗ trợ cả dạng -help (1 dấu gạch) ngoài -h và --help
+    normalized_argv = ["--help" if arg == "-help" else arg for arg in raw_argv]
+    args = _build_parser().parse_args(normalized_argv)
+    try:
+        if args.interactive:
+            return run_interactive_menu()
+        if args.mode == "pytest":
+            return run_layers(
+                suites=args.suite,
+                keyword=args.keyword,
+                quiet=args.quiet,
+                collect_only=args.list_tests,
+            )
+        if args.mode == "demo-create":
+            return run_demo_create(args)
+        if args.mode == "demo-open":
+            return run_demo_open(args)
+        if args.mode == "corrupt-header":
+            return run_corrupt_header(args)
+        if args.mode == "corrupt-table":
+            return run_corrupt_table(args)
+        return 1
+    except (MyFSError, ValueError, OSError) as exc:
+        print(f"Lỗi: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
