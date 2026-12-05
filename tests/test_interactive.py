@@ -1,21 +1,22 @@
-"""Bộ kiểm thử hợp nhất duy nhất cho MyFS (4 tầng + chạy theo tham số + tương tác).
+"""Bộ kiểm thử hợp nhất duy nhất cho MyFS (5 tầng + chạy theo tham số + tương tác).
 
 Cấu trúc các tầng tích hợp trong file này:
     - crypto  (TestCrypto)     : Tầng 1 - Mật mã (KDF, AES-GCM, Padding, SHA-256) [9 test]
     - structs (TestStructs)    : Tầng 2 - Cấu trúc nhị phân (DRI & USB)            [9 test]
     - volume  (TestVolume)     : Tầng 3 - Tạo/mở volume & tự phục hồi             [10 test]
-    - cli     (TestCliAndList) : Tầng 4 - Thao tác list_files & Giao diện CLI     [4 test]
+    - ops     (TestOperations) : Tầng 4 - Import, Export, Đặt/đổi mật khẩu file   [7 test]
+    - cli     (TestCliAndList) : Tầng 5 - Thao tác list_files & Giao diện CLI     [6 test]
 
 Ví dụ sử dụng:
     python tests/test_interactive.py -help                     # xem hướng dẫn & menu tham số
     python tests/test_interactive.py                           # chạy tất cả các tầng + bảng tổng hợp
     python tests/test_interactive.py --suite all -q            # chạy tất cả (gọn) + bảng tổng hợp
-    python tests/test_interactive.py --suite volume            # chỉ chạy 1 tầng
-    python tests/test_interactive.py --suite crypto cli        # chạy nhiều tầng được chọn
+    python tests/test_interactive.py --suite ops               # chỉ chạy 1 tầng
+    python tests/test_interactive.py --suite crypto ops cli    # chạy nhiều tầng được chọn
     python tests/test_interactive.py --suite all -k tamper     # lọc các test có từ khóa 'tamper'
     python tests/test_interactive.py --list-tests              # liệt kê toàn bộ test từng tầng
     python tests/test_interactive.py --interactive             # mở menu tương tác
-    python -m pytest                                           # chạy toàn bộ 32 test qua pytest chuẩn
+    python -m pytest                                           # chạy toàn bộ 41 test qua pytest chuẩn
 """
 from __future__ import annotations
 
@@ -35,7 +36,7 @@ _SRC_DIR = os.path.abspath(os.path.join(_TESTS_DIR, "..", "src"))
 if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
-from myfs import cli
+from myfs import cli, operations
 from myfs import constants as C
 from myfs.crypto_layer import (
     DEFAULT_ARGON2ID,
@@ -51,7 +52,7 @@ from myfs.crypto_layer import (
     strip_padding,
 )
 from myfs.errors import FormatError, IntegrityError, LimitError, MyFSError, WrongPasswordError
-from myfs.operations import list_files
+from myfs.operations import export_file, import_file, list_files, set_file_password
 from myfs.structs import (
     FullEntry,
     Header,
@@ -355,7 +356,288 @@ class TestVolume:
 
 
 # ===========================================================================
-# TẦNG 4: THAO TÁC FILE & GIAO DIỆN CLI (operations + cli)
+# TẦNG 4: THAO TÁC IMPORT, EXPORT & MẬT KHẨU FILE (operations)
+# ===========================================================================
+class TestOperations:
+    def test_import_export_roundtrip_all_modes(self, tmp_path):
+        dri = tmp_path / "MyFS.DRI"
+        usb = tmp_path / "MyFS.USB"
+        create_volume(str(dri), str(usb), "vol_pw", kdf=FAST)
+
+        src_dir = tmp_path / "src"
+        out_dir = tmp_path / "out"
+        src_dir.mkdir()
+
+        f0 = src_dir / "plain.bin"
+        f1 = src_dir / "vol_enc.txt"
+        f2 = src_dir / "file_enc.txt"
+        d0 = b"du lieu khong ma hoa " * 20
+        d1 = "Nội dung bảo vệ bằng khóa volume".encode("utf-8")
+        d2 = b"SECRET_PAYLOAD_1234567890" * 5
+
+        f0.write_bytes(d0)
+        f1.write_bytes(d1)
+        f2.write_bytes(d2)
+
+        vol = open_volume(str(dri), str(usb), "vol_pw")
+        i0 = import_file(vol, str(f0), protection_mode=C.MODE_PLAIN)
+        i1 = import_file(vol, str(f1), protection_mode=C.MODE_VOLUME_KEY)
+        i2 = import_file(vol, str(f2), protection_mode=C.MODE_FILE_KEY, file_password="pw_rieng_khong_luu")
+        vol.close()
+
+        assert (i0, i1, i2) == (0, 1, 2)
+        dri_bytes = dri.read_bytes()
+        usb_bytes = usb.read_bytes()
+        assert d0 in dri_bytes[C.DATA_REGION_OFFSET:]
+        assert b"SECRET_PAYLOAD_1234567890" not in dri_bytes
+        assert b"pw_rieng_khong_luu" not in dri_bytes
+        assert b"pw_rieng_khong_luu" not in usb_bytes
+
+        vol2 = open_volume(str(dri), str(usb), "vol_pw")
+        p0 = export_file(vol2, i0, dest_dir=str(out_dir))
+        p1 = export_file(vol2, i1, dest_dir=str(out_dir))
+        p2 = export_file(vol2, i2, dest_dir=str(out_dir), file_password="pw_rieng_khong_luu")
+        vol2.close()
+
+        assert open(p0, "rb").read() == d0
+        assert open(p1, "rb").read() == d1
+        assert open(p2, "rb").read() == d2
+
+    def test_import_same_content_different_ciphertext_and_length(self, tmp_path):
+        dri = tmp_path / "MyFS.DRI"
+        usb = tmp_path / "MyFS.USB"
+        create_volume(str(dri), str(usb), "vol_pw", kdf=FAST)
+
+        sample = tmp_path / "same.txt"
+        sample.write_bytes(b"same content every time")
+
+        vol = open_volume(str(dri), str(usb), "vol_pw")
+        indices = [
+            import_file(vol, str(sample), protection_mode=C.MODE_FILE_KEY, file_password="same_pw")
+            for _ in range(8)
+        ]
+
+        ivs = {vol.full_entries[i].file_iv for i in indices}
+        sizes = {vol.full_entries[i].stored_size for i in indices}
+        dri_bytes = dri.read_bytes()
+        blocks = {
+            dri_bytes[
+                C.DATA_REGION_OFFSET + vol.full_entries[i].data_offset :
+                C.DATA_REGION_OFFSET + vol.full_entries[i].data_offset + vol.full_entries[i].stored_size
+            ]
+            for i in indices
+        }
+        vol.close()
+
+        assert len(ivs) == 8
+        assert len(blocks) == 8
+        assert len(sizes) > 1
+
+    def test_import_file_limits_and_slot_priority(self, tmp_path, monkeypatch):
+        dri = tmp_path / "MyFS.DRI"
+        usb = tmp_path / "MyFS.USB"
+        create_volume(str(dri), str(usb), "pw", kdf=FAST)
+
+        small = tmp_path / "small.txt"
+        small.write_bytes(b"12345")
+        medium = tmp_path / "medium.bin"
+        medium.write_bytes(b"A" * 50)
+        too_big = tmp_path / "huge.bin"
+        too_big.write_bytes(b"B" * 120)
+
+        monkeypatch.setattr(operations, "IMPORTANT_FILE_LIMIT", 20)
+        monkeypatch.setattr(operations, "MAX_FILE_SIZE", 100)
+
+        vol = open_volume(str(dri), str(usb), "pw")
+
+        # File > 1000MB (theo hằng số đã patch = 100) phải bị từ chối
+        with pytest.raises(LimitError):
+            import_file(vol, str(too_big))
+
+        # File > 100MB (theo hằng số đã patch = 20) tự động chuyển về chế độ 0
+        idx_med = import_file(vol, str(medium), protection_mode=C.MODE_FILE_KEY, file_password="ignored")
+        assert vol.full_entries[idx_med].protection_mode == C.MODE_PLAIN
+
+        # Giả lập gần đầy: chỉ còn mục 5 là DELETED và mục 126 là EMPTY -> phải ưu tiên 126 trước
+        for i in range(1, C.MAX_FILES - 1):
+            vol.public_entries[i] = PublicEntry(state=C.STATE_USED, data_offset=0, stored_size=0)
+            vol.full_entries[i] = FullEntry(state=C.STATE_USED, file_name=f"f{i}")
+        vol.public_entries[5] = PublicEntry(state=C.STATE_DELETED, data_offset=0, stored_size=0)
+        vol.full_entries[5] = FullEntry(state=C.STATE_DELETED, file_name="deleted_old.txt")
+        vol.sync_dri_tables()
+        vol.save_usb()
+
+        idx_empty = import_file(vol, str(small))
+        assert idx_empty == C.MAX_FILES - 1
+
+        # Hết mục trống, chỉ còn mục 5 (DELETED): không xác nhận -> từ chối; xác nhận -> dùng lại
+        with pytest.raises(LimitError):
+            import_file(vol, str(small), confirm_reuse_deleted=lambda _idx, _name: False)
+
+        reused_info: list[tuple[int, str]] = []
+        idx_reused = import_file(
+            vol,
+            str(small),
+            confirm_reuse_deleted=lambda idx, name: reused_info.append((idx, name)) or True,
+        )
+        assert idx_reused == 5
+        assert reused_info == [(5, "deleted_old.txt")]
+
+        # Đầy hoàn toàn 127 mục -> LimitError
+        with pytest.raises(LimitError):
+            import_file(vol, str(small))
+        vol.close()
+
+    def test_import_empty_file_and_vietnamese_name(self, tmp_path):
+        dri = tmp_path / "MyFS.DRI"
+        usb = tmp_path / "MyFS.USB"
+        create_volume(str(dri), str(usb), "pw", kdf=FAST)
+
+        empty_f = tmp_path / "tập tin rỗng tiếng việt.txt"
+        empty_f.write_bytes(b"")
+
+        vol = open_volume(str(dri), str(usb), "pw")
+        i0 = import_file(vol, str(empty_f), protection_mode=C.MODE_PLAIN)
+        i2 = import_file(vol, str(empty_f), protection_mode=C.MODE_FILE_KEY, file_password="pw2")
+
+        out_dir = tmp_path / "out"
+        p0 = export_file(vol, i0, dest_dir=str(out_dir))
+        p2 = export_file(vol, i2, dest_dir=str(out_dir), file_password="pw2", on_conflict="rename")
+        vol.close()
+
+        assert os.path.basename(p0) == "tập tin rỗng tiếng việt.txt"
+        assert os.path.basename(p2) == "tập tin rỗng tiếng việt (1).txt"
+        assert open(p0, "rb").read() == b""
+        assert open(p2, "rb").read() == b""
+
+    def test_export_wrong_password_and_tamper_detection(self, tmp_path):
+        dri = tmp_path / "MyFS.DRI"
+        usb = tmp_path / "MyFS.USB"
+        create_volume(str(dri), str(usb), "pw", kdf=FAST)
+
+        f0 = tmp_path / "p.bin"
+        f2 = tmp_path / "s.bin"
+        f0.write_bytes(b"plain_data_12345")
+        f2.write_bytes(b"secret_data_12345")
+
+        vol = open_volume(str(dri), str(usb), "pw")
+        i0 = import_file(vol, str(f0), protection_mode=C.MODE_PLAIN)
+        i2 = import_file(vol, str(f2), protection_mode=C.MODE_FILE_KEY, file_password="good")
+
+        with pytest.raises(WrongPasswordError):
+            export_file(vol, i2, dest_dir=str(tmp_path / "o1"), file_password="bad")
+
+        # Phá 1 byte của khối chế độ 2 -> lỗi thẻ GCM
+        off2 = C.DATA_REGION_OFFSET + vol.full_entries[i2].data_offset
+        raw = bytearray(dri.read_bytes())
+        raw[off2] ^= 0x01
+        dri.write_bytes(bytes(raw))
+
+        with pytest.raises(IntegrityError):
+            export_file(vol, i2, dest_dir=str(tmp_path / "o2"), file_password="good")
+
+        # Phá 1 byte của khối chế độ 0 -> lỗi SHA-256, trừ khi người dùng đồng ý vẫn xuất
+        off0 = C.DATA_REGION_OFFSET + vol.full_entries[i0].data_offset
+        raw = bytearray(dri.read_bytes())
+        raw[off0] ^= 0xFF
+        dri.write_bytes(bytes(raw))
+
+        with pytest.raises(IntegrityError):
+            export_file(vol, i0, dest_dir=str(tmp_path / "o3"))
+
+        out_bad = export_file(vol, i0, dest_dir=str(tmp_path / "o4"), ignore_hash_mismatch=True)
+        assert open(out_bad, "rb").read() != b"plain_data_12345"
+        vol.close()
+
+    def test_export_conflict_and_restore_original_path(self, tmp_path):
+        dri = tmp_path / "MyFS.DRI"
+        usb = tmp_path / "MyFS.USB"
+        create_volume(str(dri), str(usb), "pw", kdf=FAST)
+
+        orig_dir = tmp_path / "orig_folder"
+        orig_dir.mkdir()
+        orig_file = orig_dir / "doc.txt"
+        orig_file.write_bytes(b"original content")
+
+        vol = open_volume(str(dri), str(usb), "pw")
+        idx = import_file(vol, str(orig_file), protection_mode=C.MODE_VOLUME_KEY)
+
+        # Xóa file gốc bên ngoài rồi export khôi phục về đúng thư mục gốc
+        orig_file.unlink()
+        restored = export_file(vol, idx, restore_original_path=True)
+        assert restored == str(orig_file)
+        assert orig_file.read_bytes() == b"original content"
+
+        # Kiểm tra xử lý trùng file
+        with pytest.raises(FileExistsError):
+            export_file(vol, idx, restore_original_path=True, on_conflict="error")
+
+        renamed = export_file(vol, idx, restore_original_path=True, on_conflict="rename")
+        assert renamed == str(orig_dir / "doc (1).txt")
+
+        orig_file.write_bytes(b"changed outside")
+        overwritten = export_file(vol, idx, restore_original_path=True, on_conflict="overwrite")
+        assert overwritten == str(orig_file)
+        assert orig_file.read_bytes() == b"original content"
+
+        # Thư mục gốc không còn tồn tại -> FileNotFoundError
+        for p in orig_dir.iterdir():
+            p.unlink()
+        orig_dir.rmdir()
+        with pytest.raises(FileNotFoundError):
+            export_file(vol, idx, restore_original_path=True)
+        vol.close()
+
+    def test_set_file_password_transitions_and_reencrypts(self, tmp_path, monkeypatch):
+        dri = tmp_path / "MyFS.DRI"
+        usb = tmp_path / "MyFS.USB"
+        create_volume(str(dri), str(usb), "vol_pw", kdf=FAST)
+
+        f0 = tmp_path / "from_plain.txt"
+        f1 = tmp_path / "from_vol.txt"
+        f_big = tmp_path / "big_plain.bin"
+        f0.write_bytes(b"PLAIN_DATA_SHOULD_BE_WIPED")
+        f1.write_bytes(b"volume protected content")
+        f_big.write_bytes(b"Z" * 50)
+
+        vol = open_volume(str(dri), str(usb), "vol_pw")
+        i0 = import_file(vol, str(f0), protection_mode=C.MODE_PLAIN)
+        i1 = import_file(vol, str(f1), protection_mode=C.MODE_VOLUME_KEY)
+
+        # Đặt mật khẩu cho file từ chế độ 0 -> chuyển sang chế độ 2, xóa khối cũ
+        set_file_password(vol, i0, "pw_new_0")
+        assert vol.full_entries[i0].protection_mode == C.MODE_FILE_KEY
+        assert b"PLAIN_DATA_SHOULD_BE_WIPED" not in dri.read_bytes()
+
+        # Đặt mật khẩu cho file từ chế độ 1 -> chuyển sang chế độ 2
+        set_file_password(vol, i1, "pw_new_1")
+        old_iv = vol.full_entries[i1].file_iv
+        old_salt = vol.full_entries[i1].file_salt
+
+        # Đổi mật khẩu ở chế độ 2: sai mật khẩu cũ -> lỗi, đúng -> đổi thành công
+        with pytest.raises(WrongPasswordError):
+            set_file_password(vol, i1, "pw_new_2", old_password="wrong")
+
+        set_file_password(vol, i1, "pw_new_2", old_password="pw_new_1")
+        assert vol.full_entries[i1].file_iv != old_iv
+        assert vol.full_entries[i1].file_salt != old_salt
+
+        with pytest.raises(WrongPasswordError):
+            export_file(vol, i1, dest_dir=str(tmp_path / "e1"), file_password="pw_new_1")
+
+        out1 = export_file(vol, i1, dest_dir=str(tmp_path / "e2"), file_password="pw_new_2")
+        assert open(out1, "rb").read() == b"volume protected content"
+
+        # File > 100MB (chế độ 0) không cho đặt mật khẩu
+        monkeypatch.setattr(operations, "IMPORTANT_FILE_LIMIT", 20)
+        i_big = import_file(vol, str(f_big), protection_mode=C.MODE_PLAIN)
+        with pytest.raises(LimitError):
+            set_file_password(vol, i_big, "pw_fail")
+        vol.close()
+
+
+# ===========================================================================
+# TẦNG 5: THAO TÁC FILE & GIAO DIỆN CLI (operations + cli)
 # ===========================================================================
 class TestCliAndList:
     def test_list_files_filters_only_used_entries(self, tmp_path):
@@ -435,6 +717,65 @@ class TestCliAndList:
         assert rc == 2
         assert "[chưa làm]" in capsys.readouterr().err
 
+    def test_cli_import_set_password_and_export_flow(self, tmp_path, monkeypatch, capsys):
+        dri = tmp_path / "MyFS.DRI"
+        usb = tmp_path / "MyFS.USB"
+        create_volume(str(dri), str(usb), "vol_pw", kdf=FAST)
+
+        src_file = tmp_path / "note.txt"
+        src_file.write_text("Nội dung đồ án MyFS", encoding="utf-8")
+        out_dir = tmp_path / "exported"
+
+        # 1. import (chế độ 1) -> chỉ hỏi vol_pw
+        pw_import = iter(["vol_pw"])
+        monkeypatch.setattr(getpass, "getpass", lambda _prompt="": next(pw_import))
+        assert cli.main(["import", "--dri", str(dri), "--usb", str(usb), str(src_file)]) == 0
+        assert "Đã import vào mục #0" in capsys.readouterr().out
+
+        # 2. list -> thấy note.txt
+        pw_list = iter(["vol_pw"])
+        monkeypatch.setattr(getpass, "getpass", lambda _prompt="": next(pw_list))
+        assert cli.main(["list", "--dri", str(dri), "--usb", str(usb)]) == 0
+        assert "note.txt" in capsys.readouterr().out
+
+        # 3. set-password cho mục 0 -> hỏi vol_pw + 2 lần file_pw
+        pw_set = iter(["vol_pw", "file_pw_1", "file_pw_1"])
+        monkeypatch.setattr(getpass, "getpass", lambda _prompt="": next(pw_set))
+        assert cli.main(["set-password", "--dri", str(dri), "--usb", str(usb), "0"]) == 0
+        assert "Đã cập nhật mật khẩu cho mục #0" in capsys.readouterr().out
+
+        # 4. export mục 0 -> hỏi vol_pw + file_pw_1
+        pw_export = iter(["vol_pw", "file_pw_1"])
+        monkeypatch.setattr(getpass, "getpass", lambda _prompt="": next(pw_export))
+        assert (
+            cli.main(["export", "--dri", str(dri), "--usb", str(usb), "0", "--dest", str(out_dir)])
+            == 0
+        )
+        assert (out_dir / "note.txt").read_text(encoding="utf-8") == "Nội dung đồ án MyFS"
+
+    def test_cli_export_conflict_rename(self, tmp_path, monkeypatch):
+        dri = tmp_path / "MyFS.DRI"
+        usb = tmp_path / "MyFS.USB"
+        create_volume(str(dri), str(usb), "vol_pw", kdf=FAST)
+
+        src_file = tmp_path / "dup.txt"
+        src_file.write_bytes(b"hello_dup")
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+        (out_dir / "dup.txt").write_bytes(b"existing")
+
+        vol = open_volume(str(dri), str(usb), "vol_pw")
+        import_file(vol, str(src_file), protection_mode=C.MODE_VOLUME_KEY)
+        vol.close()
+
+        monkeypatch.setattr(getpass, "getpass", lambda _prompt="": "vol_pw")
+        monkeypatch.setattr("builtins.input", lambda _prompt="": "đ")
+
+        rc = cli.main(["export", "--dri", str(dri), "--usb", str(usb), "0", "--dest", str(out_dir)])
+        assert rc == 0
+        assert (out_dir / "dup.txt").read_bytes() == b"existing"
+        assert (out_dir / "dup (1).txt").read_bytes() == b"hello_dup"
+
 
 # ===========================================================================
 # TRÌNH ĐIỀU PHỐI CHẠY TEST THEO TẦNG & BÁO CÁO TỔNG HỢP
@@ -452,6 +793,7 @@ LAYERS: tuple[LayerSpec, ...] = (
     LayerSpec("crypto", "Mật mã (KDF, AES-GCM, Padding, SHA-256)", "TestCrypto"),
     LayerSpec("structs", "Cấu trúc nhị phân (DRI & USB)", "TestStructs"),
     LayerSpec("volume", "Quản lý Volume & Tự phục hồi", "TestVolume"),
+    LayerSpec("ops", "Thao tác Import, Export & Mật khẩu file", "TestOperations"),
     LayerSpec("cli", "Thao tác list_files & Giao diện CLI", "TestCliAndList"),
 )
 LAYER_BY_KEY: dict[str, LayerSpec] = {layer.key: layer for layer in LAYERS}
@@ -688,7 +1030,7 @@ def run_interactive_menu() -> int:
     while True:
         print("\n=== MYFS TEST INTERACTIVE ===")
         print("1. Chạy TẤT CẢ các tầng (kèm báo cáo từng tầng & tổng quát)")
-        print("2. Chọn một hoặc nhiều tầng (crypto / structs / volume / cli)")
+        print("2. Chọn một hoặc nhiều tầng (crypto / structs / volume / ops / cli)")
         print("3. Tạo volume kiểm thử (create_volume)")
         print("4. Mở volume & kiểm tra chéo (open_volume)")
         print("5. Phá thử header chính DRI để test tự phục hồi")
@@ -701,7 +1043,7 @@ def run_interactive_menu() -> int:
         if choice == "1":
             run_layers(["all"])
         elif choice == "2":
-            raw = input("Nhập các tầng cách nhau bởi dấu cách (vd: volume cli): ").strip().lower()
+            raw = input("Nhập các tầng cách nhau bởi dấu cách (vd: ops cli): ").strip().lower()
             parts = raw.split()
             if not parts or any(p not in LAYER_BY_KEY for p in parts):
                 print(f"Tầng không hợp lệ. Các tầng hợp lệ: {', '.join(LAYER_BY_KEY)}")
@@ -738,18 +1080,19 @@ def _build_parser() -> argparse.ArgumentParser:
     epilog = """
 MENU LỰA CHỌN NHANH & VÍ DỤ:
   Các tầng (--suite):
-    all      : Chạy toàn bộ 4 tầng (32 test) rồi in báo cáo từng tầng & tổng quát
+    all      : Chạy toàn bộ 5 tầng (41 test) rồi in báo cáo từng tầng & tổng quát
     crypto   : Tầng 1 - Mật mã (9 test)
     structs  : Tầng 2 - Cấu trúc nhị phân DRI & USB (9 test)
     volume   : Tầng 3 - Tạo/mở volume, mật khẩu, tự phục hồi DRI-USB (10 test)
-    cli      : Tầng 4 - Liệt kê file & Giao diện CLI (4 test)
+    ops      : Tầng 4 - Import, Export, Đặt/đổi mật khẩu file (7 test)
+    cli      : Tầng 5 - Liệt kê file & Giao diện CLI (6 test)
 
   Ví dụ lệnh:
     python tests/test_interactive.py -help
     python tests/test_interactive.py --suite all
     python tests/test_interactive.py --suite all -q
-    python tests/test_interactive.py --suite volume
-    python tests/test_interactive.py --suite crypto volume
+    python tests/test_interactive.py --suite ops
+    python tests/test_interactive.py --suite crypto ops cli
     python tests/test_interactive.py --suite all -k wrong_password
     python tests/test_interactive.py --list-tests
     python tests/test_interactive.py --interactive

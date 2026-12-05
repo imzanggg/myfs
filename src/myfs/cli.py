@@ -25,7 +25,7 @@ from .constants import (
     MODE_VOLUME_KEY,
     STATE_USED,
 )
-from .errors import MyFSError
+from .errors import LimitError, MyFSError
 from .operations import export_file, import_file, list_files, set_file_password
 from .volume import create_volume, open_volume
 
@@ -64,6 +64,42 @@ def _prompt_new_password(prompt: str, confirm_prompt: str) -> str:
     if pw1 != pw2:
         raise ValueError("Hai lần nhập mật khẩu không khớp")
     return pw1
+
+
+def _confirm_reuse_deleted(index: int, deleted_name: str) -> bool:
+    """Hỏi xác nhận người dùng khi volume hết mục trống và cần dùng lại mục đã xóa."""
+    ans = input(
+        f"Volume đã hết mục trống. Dùng lại mục #{index} (đã xóa: {deleted_name})? [y/N]: "
+    ).strip().lower()
+    return ans in ("y", "yes")
+
+
+def _ask_export_conflict(existing_path: str) -> str:
+    """Hỏi người dùng khi file đích khi export đã tồn tại."""
+    while True:
+        ans = input(
+            f"File đã tồn tại: {existing_path}\n"
+            "Chọn hành động - [g]hi đè / [đ]ổi tên / [h]ủy: "
+        ).strip().lower()
+        if ans in ("g", "o", "overwrite"):
+            return "overwrite"
+        if ans in ("đ", "d", "r", "rename"):
+            return "rename"
+        if ans in ("h", "c", "cancel", ""):
+            return "cancel"
+        print("Lựa chọn không hợp lệ, vui lòng nhập g, đ hoặc h.")
+
+
+def _ask_hash_mismatch(expected_hash: bytes, actual_hash: bytes) -> bool:
+    """Cảnh báo khi SHA-256 của dữ liệu export không khớp content_hash."""
+    print(
+        "[CẢNH BÁO] SHA-256 nội dung không khớp metadata trong USB!\n"
+        f"  Kỳ vọng: {expected_hash.hex()}\n"
+        f"  Thực tế: {actual_hash.hex()}",
+        file=sys.stderr,
+    )
+    ans = input("Dữ liệu có thể đã bị hỏng/sửa. Vẫn muốn xuất file? [y/N]: ").strip().lower()
+    return ans in ("y", "yes")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -153,17 +189,28 @@ def _cmd_list(args: argparse.Namespace) -> int:
 
 def _cmd_import(args: argparse.Namespace) -> int:
     """Thực thi lệnh import: mở volume và đưa file ngoài vào MyFS."""
+    if not os.path.isfile(args.path):
+        raise FileNotFoundError(f"Không tìm thấy tập tin nguồn: {args.path}")
+
     vol_pw = getpass.getpass("Nhập mật khẩu volume: ")
     vol = open_volume(args.dri, args.usb, vol_pw)
     try:
         file_pw: str | None = None
-        if args.mode == MODE_FILE_KEY:
-            if not (os.path.isfile(args.path) and os.path.getsize(args.path) > IMPORTANT_FILE_LIMIT):
-                file_pw = _prompt_new_password(
-                    "Nhập mật khẩu riêng cho file: ",
-                    "Nhập lại mật khẩu riêng cho file: ",
-                )
-        idx = import_file(vol, args.path, protection_mode=args.mode, file_password=file_pw)
+        if os.path.getsize(args.path) > IMPORTANT_FILE_LIMIT:
+            if args.mode != MODE_PLAIN:
+                print("Lưu ý: tập tin > 100MB sẽ được tự động lưu ở chế độ 0 (không mã hóa).")
+        elif args.mode == MODE_FILE_KEY:
+            file_pw = _prompt_new_password(
+                "Nhập mật khẩu riêng cho file: ",
+                "Nhập lại mật khẩu riêng cho file: ",
+            )
+        idx = import_file(
+            vol,
+            args.path,
+            protection_mode=args.mode,
+            file_password=file_pw,
+            confirm_reuse_deleted=_confirm_reuse_deleted,
+        )
         print(f"Đã import vào mục #{idx}")
     finally:
         vol.close()
@@ -186,6 +233,8 @@ def _cmd_export(args: argparse.Namespace) -> int:
             dest_dir=args.dest,
             file_password=file_pw,
             restore_original_path=args.restore_path,
+            on_conflict=_ask_export_conflict,
+            confirm_hash_mismatch=_ask_hash_mismatch,
         )
         print(f"Đã export ra: {out_path}")
     finally:
@@ -201,8 +250,13 @@ def _cmd_set_password(args: argparse.Namespace) -> int:
         old_pw: str | None = None
         if 0 <= args.index < len(vol.full_entries):
             entry = vol.full_entries[args.index]
-            if entry.state == STATE_USED and entry.protection_mode == MODE_FILE_KEY:
-                old_pw = getpass.getpass("Nhập mật khẩu cũ của file: ")
+            if entry.state == STATE_USED:
+                if entry.original_size > IMPORTANT_FILE_LIMIT:
+                    raise LimitError(
+                        "Tập tin lớn hơn 100MB thuộc chế độ không mã hóa, không hỗ trợ đặt mật khẩu"
+                    )
+                if entry.protection_mode == MODE_FILE_KEY:
+                    old_pw = getpass.getpass("Nhập mật khẩu cũ của file: ")
         new_pw = _prompt_new_password(
             "Nhập mật khẩu mới cho file: ",
             "Nhập lại mật khẩu mới cho file: ",
