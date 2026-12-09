@@ -1,22 +1,23 @@
-"""Bộ kiểm thử hợp nhất duy nhất cho MyFS (5 tầng + chạy theo tham số + tương tác).
+"""Bộ kiểm thử hợp nhất duy nhất cho MyFS (6 tầng + chạy theo tham số + tương tác).
 
 Cấu trúc các tầng tích hợp trong file này:
-    - crypto  (TestCrypto)     : Tầng 1 - Mật mã (KDF, AES-GCM, Padding, SHA-256) [9 test]
-    - structs (TestStructs)    : Tầng 2 - Cấu trúc nhị phân (DRI & USB)            [9 test]
-    - volume  (TestVolume)     : Tầng 3 - Tạo/mở volume & tự phục hồi             [10 test]
-    - ops     (TestOperations) : Tầng 4 - Import, Export, Đặt/đổi mật khẩu file   [7 test]
-    - cli     (TestCliAndList) : Tầng 5 - Thao tác list_files & Giao diện CLI     [6 test]
+    - crypto   (TestCrypto)     : Tầng 1 - Mật mã (KDF, AES-GCM, Padding, SHA-256)        [9 test]
+    - structs  (TestStructs)    : Tầng 2 - Cấu trúc nhị phân (DRI & USB)                   [9 test]
+    - volume   (TestVolume)     : Tầng 3 - Tạo/mở volume & tự phục hồi                    [10 test]
+    - ops      (TestOperations) : Tầng 4 - Import, Export, Đặt/đổi mật khẩu file          [7 test]
+    - deletion (TestDeletion)   : Tầng 5 - Xóa thường, xóa vĩnh viễn & phục hồi           [23 test]
+    - cli      (TestCliAndList) : Tầng 6 - Thao tác list_files & Giao diện CLI            [11 test]
 
 Ví dụ sử dụng:
-    python tests/test_interactive.py -help                     # xem hướng dẫn & menu tham số
-    python tests/test_interactive.py                           # chạy tất cả các tầng + bảng tổng hợp
-    python tests/test_interactive.py --suite all -q            # chạy tất cả (gọn) + bảng tổng hợp
-    python tests/test_interactive.py --suite ops               # chỉ chạy 1 tầng
-    python tests/test_interactive.py --suite crypto ops cli    # chạy nhiều tầng được chọn
-    python tests/test_interactive.py --suite all -k tamper     # lọc các test có từ khóa 'tamper'
-    python tests/test_interactive.py --list-tests              # liệt kê toàn bộ test từng tầng
-    python tests/test_interactive.py --interactive             # mở menu tương tác
-    python -m pytest                                           # chạy toàn bộ 41 test qua pytest chuẩn
+    python tests/test_interactive.py -help                      # xem hướng dẫn & menu tham số
+    python tests/test_interactive.py                            # chạy tất cả 6 tầng + bảng tổng hợp
+    python tests/test_interactive.py --suite all -q             # chạy tất cả (gọn) + bảng tổng hợp
+    python tests/test_interactive.py --suite deletion           # chỉ chạy tầng xóa & phục hồi
+    python tests/test_interactive.py --suite ops deletion cli   # chạy nhiều tầng được chọn
+    python tests/test_interactive.py --suite all -k tamper      # lọc các test có từ khóa 'tamper'
+    python tests/test_interactive.py --list-tests               # liệt kê toàn bộ test từng tầng
+    python tests/test_interactive.py --interactive              # mở menu tương tác
+    python -m pytest                                            # chạy toàn bộ 69 test qua pytest chuẩn
 """
 from __future__ import annotations
 
@@ -36,7 +37,7 @@ _SRC_DIR = os.path.abspath(os.path.join(_TESTS_DIR, "..", "src"))
 if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
-from myfs import cli, operations
+from myfs import cli, deletion, operations
 from myfs import constants as C
 from myfs.crypto_layer import (
     DEFAULT_ARGON2ID,
@@ -50,6 +51,12 @@ from myfs.crypto_layer import (
     random_bytes,
     sha256,
     strip_padding,
+)
+from myfs.deletion import (
+    delete_file,
+    list_deleted_files,
+    permanent_delete_file,
+    recover_file,
 )
 from myfs.errors import FormatError, IntegrityError, LimitError, MyFSError, WrongPasswordError
 from myfs.operations import export_file, import_file, list_files, set_file_password
@@ -68,6 +75,34 @@ from myfs.volume import create_volume, open_volume
 
 # Số vòng lặp nhỏ để các test KDF chạy nhanh; giá trị thật dùng DEFAULT_PBKDF2.
 FAST = KdfParams(C.KDF_PBKDF2, 1000)
+VOL_PW = "vol_pw"
+
+
+@pytest.fixture
+def paths(tmp_path):
+    dri = str(tmp_path / "MyFS.DRI")
+    usb = str(tmp_path / "MyFS.USB")
+    create_volume(dri, usb, VOL_PW, kdf=FAST)
+    return dri, usb
+
+
+def _src(tmp_path, name: str, data: bytes) -> str:
+    p = tmp_path / name
+    p.write_bytes(data)
+    return str(p)
+
+
+def _block(dri: str, entry) -> bytes:
+    with open(dri, "rb") as f:
+        f.seek(C.DATA_REGION_OFFSET + entry.data_offset)
+        return f.read(entry.stored_size)
+
+
+def _corrupt_block(dri: str, entry) -> None:
+    """Ghi đè khối dữ liệu của mục bằng byte 0xEE (giả lập dữ liệu bị đè mất)."""
+    with open(dri, "r+b") as f:
+        f.seek(C.DATA_REGION_OFFSET + entry.data_offset)
+        f.write(b"\xEE" * entry.stored_size)
 
 
 # ===========================================================================
@@ -637,9 +672,299 @@ class TestOperations:
 
 
 # ===========================================================================
-# TẦNG 5: THAO TÁC FILE & GIAO DIỆN CLI (operations + cli)
+# TẦNG 5: XÓA THƯỜNG, XÓA VĨNH VIỄN & PHỤC HỒI (deletion)
+# ===========================================================================
+class TestDeletion:
+    # --- Xóa thường ---
+    def test_delete_hides_file_and_keeps_data(self, tmp_path, paths):
+        dri, usb = paths
+        vol = open_volume(dri, usb, VOL_PW)
+        idx = import_file(vol, _src(tmp_path, "a.txt", b"noi dung A"), protection_mode=C.MODE_VOLUME_KEY)
+        entry = vol.full_entries[idx]
+        block_before = _block(dri, entry)
+
+        delete_file(vol, idx)
+
+        assert list_files(vol) == []
+        deleted = list_deleted_files(vol)
+        assert [d["index"] for d in deleted] == [idx]
+        assert deleted[0]["file_name"] == "a.txt"
+        assert _block(dri, vol.full_entries[idx]) == block_before  # dữ liệu không bị đụng
+        vol.close()
+
+    def test_delete_persists_in_dri_and_usb(self, tmp_path, paths):
+        dri, usb = paths
+        vol = open_volume(dri, usb, VOL_PW)
+        idx = import_file(vol, _src(tmp_path, "a.txt", b"abc"))
+        delete_file(vol, idx)
+        vol.close()
+
+        vol2 = open_volume(dri, usb, VOL_PW)
+        assert vol2.full_entries[idx].state == C.STATE_DELETED
+        assert vol2.public_entries[idx].state == C.STATE_DELETED
+        assert vol2.full_entries[idx].file_name == "a.txt"      # tên/salt/IV/hash vẫn còn
+        assert vol2.full_entries[idx].content_hash != bytes(32)
+        vol2.close()
+
+    def test_delete_invalid_states(self, tmp_path, paths):
+        dri, usb = paths
+        vol = open_volume(dri, usb, VOL_PW)
+        with pytest.raises(MyFSError):
+            delete_file(vol, 0)            # mục trống
+        with pytest.raises(MyFSError):
+            delete_file(vol, 999)          # sai chỉ số
+        with pytest.raises(MyFSError):
+            delete_file(vol, -1)
+        idx = import_file(vol, _src(tmp_path, "a.txt", b"abc"))
+        delete_file(vol, idx)
+        with pytest.raises(MyFSError):
+            delete_file(vol, idx)          # đã xóa rồi
+        vol.close()
+
+    def test_closed_volume_rejected(self, tmp_path, paths):
+        dri, usb = paths
+        vol = open_volume(dri, usb, VOL_PW)
+        idx = import_file(vol, _src(tmp_path, "a.txt", b"abc"))
+        vol.close()
+        with pytest.raises(MyFSError):
+            delete_file(vol, idx)
+
+    # --- Phục hồi ---
+    def test_recover_all_modes_roundtrip(self, tmp_path, paths):
+        dri, usb = paths
+        d0, d1, d2 = b"plain " * 30, "Nội dung khóa volume".encode("utf-8"), b"SECRET" * 40
+        vol = open_volume(dri, usb, VOL_PW)
+        i0 = import_file(vol, _src(tmp_path, "p.bin", d0), protection_mode=C.MODE_PLAIN)
+        i1 = import_file(vol, _src(tmp_path, "v.txt", d1), protection_mode=C.MODE_VOLUME_KEY)
+        i2 = import_file(vol, _src(tmp_path, "f.bin", d2), protection_mode=C.MODE_FILE_KEY, file_password="pw2")
+        for i in (i0, i1, i2):
+            delete_file(vol, i)
+        assert list_files(vol) == []
+
+        recover_file(vol, i0)
+        recover_file(vol, i1)
+        recover_file(vol, i2, file_password="pw2")
+        vol.close()
+
+        vol2 = open_volume(dri, usb, VOL_PW)           # bền vững sau khi mở lại
+        assert [it["index"] for it in list_files(vol2)] == [i0, i1, i2]
+        assert list_deleted_files(vol2) == []
+        out = tmp_path / "out"
+        assert open(export_file(vol2, i0, dest_dir=str(out)), "rb").read() == d0
+        assert open(export_file(vol2, i1, dest_dir=str(out)), "rb").read() == d1
+        assert open(export_file(vol2, i2, dest_dir=str(out), file_password="pw2"), "rb").read() == d2
+        vol2.close()
+
+    def test_recover_mode2_wrong_password_keeps_deleted(self, tmp_path, paths):
+        dri, usb = paths
+        vol = open_volume(dri, usb, VOL_PW)
+        idx = import_file(vol, _src(tmp_path, "f.bin", b"secret"), protection_mode=C.MODE_FILE_KEY,
+                          file_password="good")
+        delete_file(vol, idx)
+        with pytest.raises(WrongPasswordError):
+            recover_file(vol, idx, file_password="bad")
+        with pytest.raises(WrongPasswordError):
+            recover_file(vol, idx)                         # thiếu mật khẩu
+        assert vol.full_entries[idx].state == C.STATE_DELETED
+        recover_file(vol, idx, file_password="good")
+        assert vol.full_entries[idx].state == C.STATE_USED
+        vol.close()
+
+    @pytest.mark.parametrize("mode", [C.MODE_PLAIN, C.MODE_VOLUME_KEY, C.MODE_FILE_KEY])
+    def test_recover_fails_when_data_overwritten(self, tmp_path, paths, mode):
+        dri, usb = paths
+        vol = open_volume(dri, usb, VOL_PW)
+        idx = import_file(vol, _src(tmp_path, "a.bin", b"du lieu quan trong" * 10),
+                          protection_mode=mode, file_password="pw")
+        delete_file(vol, idx)
+        _corrupt_block(dri, vol.full_entries[idx])
+
+        with pytest.raises(IntegrityError):
+            recover_file(vol, idx, file_password="pw")
+        assert vol.full_entries[idx].state == C.STATE_DELETED      # không đổi gì
+        vol.close()
+
+    def test_recover_blocked_by_overlap_with_used_file(self, tmp_path, paths):
+        dri, usb = paths
+        vol = open_volume(dri, usb, VOL_PW)
+        idx = import_file(vol, _src(tmp_path, "a.txt", b"abc" * 100))
+        delete_file(vol, idx)
+        old = vol.full_entries[idx]
+        # Giả lập một file đang dùng chiếm đúng vùng của file đã xóa
+        vol.full_entries[5] = FullEntry(state=C.STATE_USED, data_offset=old.data_offset,
+                                        stored_size=old.stored_size, file_name="chiem_cho.txt")
+        vol.public_entries[5] = PublicEntry(C.STATE_USED, old.data_offset, old.stored_size)
+        with pytest.raises(IntegrityError):
+            recover_file(vol, idx)
+        assert vol.full_entries[idx].state == C.STATE_DELETED
+        vol.close()
+
+    def test_recover_invalid_states(self, tmp_path, paths):
+        dri, usb = paths
+        vol = open_volume(dri, usb, VOL_PW)
+        with pytest.raises(MyFSError):
+            recover_file(vol, 0)                           # mục trống
+        idx = import_file(vol, _src(tmp_path, "a.txt", b"abc"))
+        with pytest.raises(MyFSError):
+            recover_file(vol, idx)                         # đang dùng, không phải đã xóa
+        vol.close()
+
+    def test_recover_empty_file(self, tmp_path, paths):
+        dri, usb = paths
+        vol = open_volume(dri, usb, VOL_PW)
+        i0 = import_file(vol, _src(tmp_path, "rong0.txt", b""), protection_mode=C.MODE_PLAIN)
+        i1 = import_file(vol, _src(tmp_path, "rong1.txt", b""), protection_mode=C.MODE_VOLUME_KEY)
+        delete_file(vol, i0)
+        delete_file(vol, i1)
+        recover_file(vol, i0)
+        recover_file(vol, i1)
+        assert [it["index"] for it in list_files(vol)] == [i0, i1]
+        vol.close()
+
+    # --- Xóa vĩnh viễn ---
+    def test_mode0_plaintext_is_wiped_and_entry_cleared(self, tmp_path, paths):
+        dri, usb = paths
+        marker = b"MARKER_BI_MAT_KHONG_DUOC_CON_LAI_" * 20
+        vol = open_volume(dri, usb, VOL_PW)
+        idx = import_file(vol, _src(tmp_path, "m.bin", marker), protection_mode=C.MODE_PLAIN)
+        assert marker in open(dri, "rb").read()
+
+        assert permanent_delete_file(vol, idx) is True
+
+        assert marker not in open(dri, "rb").read()
+        e = vol.full_entries[idx]
+        assert e.state == C.STATE_EMPTY and e.file_name == "" and e.original_path == ""
+        assert e.file_salt == bytes(16) and e.file_iv == bytes(16) and e.content_hash == bytes(32)
+        assert vol.public_entries[idx] == PublicEntry()
+        vol.close()
+
+        vol2 = open_volume(dri, usb, VOL_PW)               # bền vững sau khi mở lại
+        assert vol2.full_entries[idx].state == C.STATE_EMPTY
+        assert list_files(vol2) == [] and list_deleted_files(vol2) == []
+        vol2.close()
+
+    @pytest.mark.parametrize("mode", [C.MODE_VOLUME_KEY, C.MODE_FILE_KEY])
+    def test_encrypted_block_is_overwritten(self, tmp_path, paths, mode):
+        dri, usb = paths
+        vol = open_volume(dri, usb, VOL_PW)
+        idx = import_file(vol, _src(tmp_path, "e.bin", b"abc" * 200), protection_mode=mode,
+                          file_password="pw")
+        old_entry = vol.full_entries[idx]
+        before = _block(dri, old_entry)
+        permanent_delete_file(vol, idx)
+        assert _block(dri, old_entry) != before
+        vol.close()
+
+    def test_cannot_recover_after_permanent_delete(self, tmp_path, paths):
+        dri, usb = paths
+        vol = open_volume(dri, usb, VOL_PW)
+        idx = import_file(vol, _src(tmp_path, "a.txt", b"abc"))
+        permanent_delete_file(vol, idx)
+        with pytest.raises(MyFSError):
+            recover_file(vol, idx)
+        vol.close()
+
+    def test_permanent_delete_from_deleted_state(self, tmp_path, paths):
+        dri, usb = paths
+        vol = open_volume(dri, usb, VOL_PW)
+        idx = import_file(vol, _src(tmp_path, "a.bin", b"data" * 50), protection_mode=C.MODE_PLAIN)
+        delete_file(vol, idx)
+        assert permanent_delete_file(vol, idx) is True
+        assert vol.full_entries[idx].state == C.STATE_EMPTY
+        vol.close()
+
+    def test_permanent_delete_invalid_states(self, tmp_path, paths):
+        dri, usb = paths
+        vol = open_volume(dri, usb, VOL_PW)
+        with pytest.raises(MyFSError):
+            permanent_delete_file(vol, 0)                  # mục trống
+        with pytest.raises(MyFSError):
+            permanent_delete_file(vol, 127)
+        vol.close()
+
+    def test_slot_is_reused_first_after_permanent_delete(self, tmp_path, paths):
+        dri, usb = paths
+        vol = open_volume(dri, usb, VOL_PW)
+        a = import_file(vol, _src(tmp_path, "a.txt", b"a"))
+        b = import_file(vol, _src(tmp_path, "b.txt", b"b"))
+        permanent_delete_file(vol, a)
+        c = import_file(vol, _src(tmp_path, "c.txt", b"c"))
+        assert (a, b, c) == (0, 1, 0)                      # mục trống được dùng lại trước
+        vol.close()
+
+    def test_other_files_untouched(self, tmp_path, paths):
+        dri, usb = paths
+        keep = b"GIU_LAI_" * 100
+        vol = open_volume(dri, usb, VOL_PW)
+        i_keep = import_file(vol, _src(tmp_path, "keep.bin", keep), protection_mode=C.MODE_PLAIN)
+        i_del = import_file(vol, _src(tmp_path, "del.bin", b"XOA_" * 100), protection_mode=C.MODE_PLAIN)
+        permanent_delete_file(vol, i_del)
+        out = export_file(vol, i_keep, dest_dir=str(tmp_path / "o"))
+        assert open(out, "rb").read() == keep
+        vol.close()
+
+    def test_overlap_skips_wipe_and_protects_other_file(self, tmp_path, paths):
+        dri, usb = paths
+        data = b"CHUNG_CHO_" * 60
+        vol = open_volume(dri, usb, VOL_PW)
+        idx = import_file(vol, _src(tmp_path, "a.bin", data), protection_mode=C.MODE_PLAIN)
+        old = vol.full_entries[idx]
+        vol.full_entries[7] = FullEntry(state=C.STATE_USED, data_offset=old.data_offset,
+                                        stored_size=old.stored_size, file_name="chung.bin")
+        vol.public_entries[7] = PublicEntry(C.STATE_USED, old.data_offset, old.stored_size)
+
+        assert permanent_delete_file(vol, idx) is False    # bỏ qua ghi đè
+        assert data in open(dri, "rb").read()              # không phá dữ liệu của mục 7
+        assert vol.full_entries[idx].state == C.STATE_EMPTY
+        vol.close()
+
+    def test_crash_after_step1_leaves_recoverable_deleted(self, tmp_path, paths, monkeypatch):
+        """Mất điện sau bước 1 (đã đánh dấu ĐÃ XÓA, chưa ghi đè): vẫn phục hồi được."""
+        dri, usb = paths
+        data = b"con nguyen" * 50
+        vol = open_volume(dri, usb, VOL_PW)
+        idx = import_file(vol, _src(tmp_path, "a.bin", data), protection_mode=C.MODE_PLAIN)
+
+        def boom(*_a, **_k):
+            raise RuntimeError("mất điện")
+        monkeypatch.setattr(deletion, "_wipe_block", boom)
+        with pytest.raises(RuntimeError):
+            permanent_delete_file(vol, idx)
+        vol.close()
+        monkeypatch.undo()
+
+        vol2 = open_volume(dri, usb, VOL_PW)
+        assert vol2.full_entries[idx].state == C.STATE_DELETED
+        recover_file(vol2, idx)
+        out = export_file(vol2, idx, dest_dir=str(tmp_path / "o"))
+        assert open(out, "rb").read() == data
+        vol2.close()
+
+    def test_crash_during_wipe_is_detected_on_recover(self, tmp_path, paths):
+        """Ghi đè dở dang (một phần khối bị đè): recover phải báo không thể phục hồi."""
+        dri, usb = paths
+        vol = open_volume(dri, usb, VOL_PW)
+        idx = import_file(vol, _src(tmp_path, "a.bin", b"A" * 3000), protection_mode=C.MODE_PLAIN)
+        delete_file(vol, idx)
+        entry = vol.full_entries[idx]
+        with open(dri, "r+b") as f:                        # chỉ đè 100 byte đầu
+            f.seek(C.DATA_REGION_OFFSET + entry.data_offset)
+            f.write(b"\x00" * 100)
+        with pytest.raises(IntegrityError):
+            recover_file(vol, idx)
+        vol.close()
+
+
+# ===========================================================================
+# TẦNG 6: THAO TÁC FILE & GIAO DIỆN CLI (operations + deletion + cli)
 # ===========================================================================
 class TestCliAndList:
+    def _run(self, monkeypatch, argv, passwords=(), answers=()):
+        pw_iter, ans_iter = iter(passwords), iter(answers)
+        monkeypatch.setattr(getpass, "getpass", lambda _p="": next(pw_iter))
+        monkeypatch.setattr("builtins.input", lambda _p="": next(ans_iter))
+        return cli.main(argv)
+
     def test_list_files_filters_only_used_entries(self, tmp_path):
         dri = tmp_path / "MyFS.DRI"
         usb = tmp_path / "MyFS.USB"
@@ -776,6 +1101,75 @@ class TestCliAndList:
         assert (out_dir / "dup.txt").read_bytes() == b"existing"
         assert (out_dir / "dup (1).txt").read_bytes() == b"hello_dup"
 
+    def test_delete_list_deleted_recover_flow(self, tmp_path, paths, monkeypatch, capsys):
+        dri, usb = paths
+        src = _src(tmp_path, "note.txt", b"Noi dung ghi chu")
+        base = ["--dri", dri, "--usb", usb]
+
+        assert self._run(monkeypatch, ["import", *base, src], [VOL_PW]) == 0
+        capsys.readouterr()
+
+        assert self._run(monkeypatch, ["delete", *base, "0"], [VOL_PW]) == 0
+        assert "Đã xóa mục #0" in capsys.readouterr().out
+
+        assert self._run(monkeypatch, ["list", *base], [VOL_PW]) == 0
+        assert "Volume chưa có tập tin nào" in capsys.readouterr().out
+
+        assert self._run(monkeypatch, ["list", *base, "--deleted"], [VOL_PW]) == 0
+        assert "note.txt" in capsys.readouterr().out
+
+        assert self._run(monkeypatch, ["recover", *base, "0"], [VOL_PW]) == 0
+        assert "Đã phục hồi mục #0" in capsys.readouterr().out
+
+        assert self._run(monkeypatch, ["list", *base], [VOL_PW]) == 0
+        assert "note.txt" in capsys.readouterr().out
+
+    def test_recover_mode2_prompts_file_password(self, tmp_path, paths, monkeypatch, capsys):
+        dri, usb = paths
+        src = _src(tmp_path, "s.txt", b"bi mat")
+        base = ["--dri", dri, "--usb", usb]
+        assert self._run(monkeypatch, ["import", *base, "--mode", "2", src],
+                         [VOL_PW, "fpw", "fpw"]) == 0
+        assert self._run(monkeypatch, ["delete", *base, "0"], [VOL_PW]) == 0
+        capsys.readouterr()
+        assert self._run(monkeypatch, ["recover", *base, "0"], [VOL_PW, "sai"]) == 1
+        assert "Sai mật khẩu riêng" in capsys.readouterr().err
+        assert self._run(monkeypatch, ["recover", *base, "0"], [VOL_PW, "fpw"]) == 0
+
+    def test_permanent_delete_requires_confirmation(self, tmp_path, paths, monkeypatch, capsys):
+        dri, usb = paths
+        src = _src(tmp_path, "x.txt", b"xxxx")
+        base = ["--dri", dri, "--usb", usb]
+        assert self._run(monkeypatch, ["import", *base, src], [VOL_PW]) == 0
+        capsys.readouterr()
+
+        # Trả lời "n" -> hủy, file vẫn còn
+        assert self._run(monkeypatch, ["delete", *base, "0", "--permanent"], [VOL_PW], ["n"]) == 1
+        assert "Đã hủy xóa vĩnh viễn" in capsys.readouterr().out
+        assert self._run(monkeypatch, ["list", *base], [VOL_PW]) == 0
+        assert "x.txt" in capsys.readouterr().out
+
+        # Trả lời "y" -> xóa vĩnh viễn, cả list thường và list --deleted đều trống
+        assert self._run(monkeypatch, ["delete", *base, "0", "--permanent"], [VOL_PW], ["y"]) == 0
+        assert "Đã xóa vĩnh viễn mục #0" in capsys.readouterr().out
+        assert self._run(monkeypatch, ["list", *base, "--deleted"], [VOL_PW]) == 0
+        assert "Không có tập tin nào đã xóa" in capsys.readouterr().out
+
+    def test_permanent_delete_yes_flag_skips_prompt(self, tmp_path, paths, monkeypatch, capsys):
+        dri, usb = paths
+        src = _src(tmp_path, "x.txt", b"xxxx")
+        base = ["--dri", dri, "--usb", usb]
+        assert self._run(monkeypatch, ["import", *base, src], [VOL_PW]) == 0
+        # không cung cấp câu trả lời nào: nếu hỏi xác nhận thì next() sẽ ném StopIteration
+        assert self._run(monkeypatch, ["delete", *base, "0", "--permanent", "--yes"], [VOL_PW]) == 0
+
+    def test_cli_errors_return_code_1(self, paths, monkeypatch, capsys):
+        dri, usb = paths
+        base = ["--dri", dri, "--usb", usb]
+        assert self._run(monkeypatch, ["delete", *base, "0"], [VOL_PW]) == 1        # mục trống
+        assert "Lỗi:" in capsys.readouterr().err
+        assert self._run(monkeypatch, ["recover", *base, "0"], [VOL_PW]) == 1
+
 
 # ===========================================================================
 # TRÌNH ĐIỀU PHỐI CHẠY TEST THEO TẦNG & BÁO CÁO TỔNG HỢP
@@ -794,6 +1188,7 @@ LAYERS: tuple[LayerSpec, ...] = (
     LayerSpec("structs", "Cấu trúc nhị phân (DRI & USB)", "TestStructs"),
     LayerSpec("volume", "Quản lý Volume & Tự phục hồi", "TestVolume"),
     LayerSpec("ops", "Thao tác Import, Export & Mật khẩu file", "TestOperations"),
+    LayerSpec("deletion", "Xóa thường, xóa vĩnh viễn & Phục hồi", "TestDeletion"),
     LayerSpec("cli", "Thao tác list_files & Giao diện CLI", "TestCliAndList"),
 )
 LAYER_BY_KEY: dict[str, LayerSpec] = {layer.key: layer for layer in LAYERS}
@@ -1030,7 +1425,7 @@ def run_interactive_menu() -> int:
     while True:
         print("\n=== MYFS TEST INTERACTIVE ===")
         print("1. Chạy TẤT CẢ các tầng (kèm báo cáo từng tầng & tổng quát)")
-        print("2. Chọn một hoặc nhiều tầng (crypto / structs / volume / ops / cli)")
+        print("2. Chọn một hoặc nhiều tầng (crypto / structs / volume / ops / deletion / cli)")
         print("3. Tạo volume kiểm thử (create_volume)")
         print("4. Mở volume & kiểm tra chéo (open_volume)")
         print("5. Phá thử header chính DRI để test tự phục hồi")
@@ -1043,7 +1438,7 @@ def run_interactive_menu() -> int:
         if choice == "1":
             run_layers(["all"])
         elif choice == "2":
-            raw = input("Nhập các tầng cách nhau bởi dấu cách (vd: ops cli): ").strip().lower()
+            raw = input("Nhập các tầng cách nhau bởi dấu cách (vd: deletion cli): ").strip().lower()
             parts = raw.split()
             if not parts or any(p not in LAYER_BY_KEY for p in parts):
                 print(f"Tầng không hợp lệ. Các tầng hợp lệ: {', '.join(LAYER_BY_KEY)}")
@@ -1080,19 +1475,20 @@ def _build_parser() -> argparse.ArgumentParser:
     epilog = """
 MENU LỰA CHỌN NHANH & VÍ DỤ:
   Các tầng (--suite):
-    all      : Chạy toàn bộ 5 tầng (41 test) rồi in báo cáo từng tầng & tổng quát
+    all      : Chạy toàn bộ 6 tầng (69 test) rồi in báo cáo từng tầng & tổng quát
     crypto   : Tầng 1 - Mật mã (9 test)
     structs  : Tầng 2 - Cấu trúc nhị phân DRI & USB (9 test)
     volume   : Tầng 3 - Tạo/mở volume, mật khẩu, tự phục hồi DRI-USB (10 test)
     ops      : Tầng 4 - Import, Export, Đặt/đổi mật khẩu file (7 test)
-    cli      : Tầng 5 - Liệt kê file & Giao diện CLI (6 test)
+    deletion : Tầng 5 - Xóa thường, xóa vĩnh viễn & Phục hồi (23 test)
+    cli      : Tầng 6 - Liệt kê file & Giao diện CLI (11 test)
 
   Ví dụ lệnh:
     python tests/test_interactive.py -help
     python tests/test_interactive.py --suite all
     python tests/test_interactive.py --suite all -q
-    python tests/test_interactive.py --suite ops
-    python tests/test_interactive.py --suite crypto ops cli
+    python tests/test_interactive.py --suite deletion
+    python tests/test_interactive.py --suite ops deletion cli
     python tests/test_interactive.py --suite all -k wrong_password
     python tests/test_interactive.py --list-tests
     python tests/test_interactive.py --interactive

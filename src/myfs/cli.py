@@ -3,9 +3,13 @@
 Ví dụ:
     python -m myfs create --dri MyFS.DRI --usb MyFS.USB
     python -m myfs list   --dri MyFS.DRI --usb MyFS.USB
+    python -m myfs list   --dri MyFS.DRI --usb MyFS.USB --deleted
     python -m myfs import --dri MyFS.DRI --usb MyFS.USB --mode 2 secret.pdf
     python -m myfs export --dri MyFS.DRI --usb MyFS.USB 0 --dest ./out
     python -m myfs set-password --dri MyFS.DRI --usb MyFS.USB 0
+    python -m myfs delete  --dri MyFS.DRI --usb MyFS.USB 0                # xóa thường (phục hồi được)
+    python -m myfs delete  --dri MyFS.DRI --usb MyFS.USB 0 --permanent    # xóa vĩnh viễn
+    python -m myfs recover --dri MyFS.DRI --usb MyFS.USB 0                # phục hồi file đã xóa thường
 """
 from __future__ import annotations
 
@@ -23,8 +27,10 @@ from .constants import (
     MODE_FILE_KEY,
     MODE_PLAIN,
     MODE_VOLUME_KEY,
+    STATE_DELETED,
     STATE_USED,
 )
+from .deletion import delete_file, list_deleted_files, permanent_delete_file, recover_file
 from .errors import LimitError, MyFSError
 from .operations import export_file, import_file, list_files, set_file_password
 from .volume import create_volume, open_volume
@@ -74,6 +80,16 @@ def _confirm_reuse_deleted(index: int, deleted_name: str) -> bool:
     return ans in ("y", "yes")
 
 
+def _confirm_permanent_delete(index: int, name: str) -> bool:
+    """Hỏi xác nhận trước khi xóa vĩnh viễn vì thao tác này không thể hoàn tác."""
+    label = f" ({name})" if name else ""
+    ans = input(
+        f"XÓA VĨNH VIỄN mục #{index}{label}: dữ liệu sẽ bị ghi đè và KHÔNG thể phục hồi. "
+        "Tiếp tục? [y/N]: "
+    ).strip().lower()
+    return ans in ("y", "yes")
+
+
 def _ask_export_conflict(existing_path: str) -> str:
     """Hỏi người dùng khi file đích khi export đã tồn tại."""
     while True:
@@ -113,7 +129,14 @@ def _build_parser() -> argparse.ArgumentParser:
         p.add_argument("--usb", default=DEFAULT_USB_NAME, help="đường dẫn file USB (metadata)")
 
     add_volume_args(sub.add_parser("create", help="tạo volume mới và đặt mật khẩu volume"))
-    add_volume_args(sub.add_parser("list", help="liệt kê các file trong MyFS"))
+
+    p_list = sub.add_parser("list", help="liệt kê các file trong MyFS")
+    add_volume_args(p_list)
+    p_list.add_argument(
+        "--deleted",
+        action="store_true",
+        help="liệt kê các file đã xóa thường (còn phục hồi được) thay vì file đang dùng",
+    )
 
     p_import = sub.add_parser("import", help="đưa file từ máy vào MyFS")
     add_volume_args(p_import)
@@ -139,6 +162,27 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pw = sub.add_parser("set-password", help="đặt hoặc đổi mật khẩu riêng của một file")
     add_volume_args(p_pw)
     p_pw.add_argument("index", type=int, help="chỉ số file")
+
+    p_del = sub.add_parser(
+        "delete",
+        help="xóa một file (mặc định: xóa thường, phục hồi được; --permanent: xóa vĩnh viễn)",
+    )
+    add_volume_args(p_del)
+    p_del.add_argument("index", type=int, help="chỉ số file (xem bằng lệnh list)")
+    p_del.add_argument(
+        "--permanent",
+        action="store_true",
+        help="xóa vĩnh viễn: ghi đè dữ liệu, không thể phục hồi",
+    )
+    p_del.add_argument(
+        "--yes",
+        action="store_true",
+        help="không hỏi xác nhận khi xóa vĩnh viễn",
+    )
+
+    p_rec = sub.add_parser("recover", help="phục hồi một file đã xóa thường")
+    add_volume_args(p_rec)
+    p_rec.add_argument("index", type=int, help="chỉ số file (xem bằng lệnh list --deleted)")
     return parser
 
 
@@ -157,19 +201,8 @@ def _cmd_create(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_list(args: argparse.Namespace) -> int:
-    """Thực thi lệnh list: mở volume và liệt kê các tập tin đang dùng."""
-    pw = getpass.getpass("Nhập mật khẩu volume: ")
-    vol = open_volume(args.dri, args.usb, pw)
-    try:
-        items = list_files(vol)
-    finally:
-        vol.close()
-
-    if not items:
-        print("Volume chưa có tập tin nào.")
-        return 0
-
+def _print_file_table(items: list[dict]) -> None:
+    """In bảng danh sách file (dùng chung cho list và list --deleted)."""
     print(
         f"{'STT':>3}  {'Tên file':<28}  {'Kích thước':>10}  {'Bảo vệ':<20}  {'Ngày sửa':<19}  Đường dẫn gốc"
     )
@@ -184,6 +217,24 @@ def _cmd_list(args: argparse.Namespace) -> int:
             f"{_format_ns(item['modified_time']):<19}  "
             f"{item['original_path']}"
         )
+
+
+def _cmd_list(args: argparse.Namespace) -> int:
+    """Thực thi lệnh list: mở volume và liệt kê các tập tin đang dùng (hoặc đã xóa nếu --deleted)."""
+    pw = getpass.getpass("Nhập mật khẩu volume: ")
+    vol = open_volume(args.dri, args.usb, pw)
+    try:
+        items = list_deleted_files(vol) if args.deleted else list_files(vol)
+    finally:
+        vol.close()
+
+    if not items:
+        print("Không có tập tin nào đã xóa." if args.deleted else "Volume chưa có tập tin nào.")
+        return 0
+
+    if args.deleted:
+        print("Các tập tin đã xóa thường (dùng 'recover <STT>' để phục hồi):")
+    _print_file_table(items)
     return 0
 
 
@@ -268,6 +319,55 @@ def _cmd_set_password(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_delete(args: argparse.Namespace) -> int:
+    """Thực thi lệnh delete: xóa thường (phục hồi được) hoặc xóa vĩnh viễn với --permanent."""
+    vol_pw = getpass.getpass("Nhập mật khẩu volume: ")
+    vol = open_volume(args.dri, args.usb, vol_pw)
+    try:
+        if not args.permanent:
+            delete_file(vol, args.index)
+            print(
+                f"Đã xóa mục #{args.index}. Có thể phục hồi bằng: "
+                f"recover {args.index} (xem danh sách bằng: list --deleted)"
+            )
+            return 0
+
+        name = ""
+        if 0 <= args.index < len(vol.full_entries):
+            name = vol.full_entries[args.index].file_name
+        if not args.yes and not _confirm_permanent_delete(args.index, name):
+            print("Đã hủy xóa vĩnh viễn.")
+            return 1
+        wiped = permanent_delete_file(vol, args.index)
+        print(f"Đã xóa vĩnh viễn mục #{args.index}.")
+        if not wiped:
+            print(
+                "[CẢNH BÁO] Khối dữ liệu chồng lên khối của file khác nên không ghi đè được; "
+                "thông tin giải mã đã bị xóa.",
+                file=sys.stderr,
+            )
+    finally:
+        vol.close()
+    return 0
+
+
+def _cmd_recover(args: argparse.Namespace) -> int:
+    """Thực thi lệnh recover: phục hồi file đã xóa thường nếu dữ liệu còn nguyên."""
+    vol_pw = getpass.getpass("Nhập mật khẩu volume: ")
+    vol = open_volume(args.dri, args.usb, vol_pw)
+    try:
+        file_pw: str | None = None
+        if 0 <= args.index < len(vol.full_entries):
+            entry = vol.full_entries[args.index]
+            if entry.state == STATE_DELETED and entry.protection_mode == MODE_FILE_KEY:
+                file_pw = getpass.getpass("Nhập mật khẩu riêng của file: ")
+        recover_file(vol, args.index, file_password=file_pw)
+        print(f"Đã phục hồi mục #{args.index}")
+    finally:
+        vol.close()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Điểm vào chính của CLI MyFS."""
     args = _build_parser().parse_args(argv)
@@ -278,6 +378,8 @@ def main(argv: list[str] | None = None) -> int:
             "import": _cmd_import,
             "export": _cmd_export,
             "set-password": _cmd_set_password,
+            "delete": _cmd_delete,
+            "recover": _cmd_recover,
         }
         return handlers[args.command](args)
     except NotImplementedError as exc:
