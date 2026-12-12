@@ -1,15 +1,17 @@
 """Tạo và mở volume MyFS (tài liệu thiết kế, mục 6.1 và 6.2).
 
-Thứ tự ghi an toàn khi mất điện: dữ liệu file -> DRI (bảng công khai và bản sao)
--> file USB ghi CUỐI CÙNG vì là bản chuẩn.
+Thứ tự ghi an toàn khi mất điện:
+  dữ liệu file -> bảng công khai DRI (+ bản sao) -> file USB ghi CUỐI CÙNG (bản chuẩn).
+Nhờ vậy, nếu gặp sự cố giữa chừng thì lần mở volume tiếp theo, quy tắc
+"USB thắng" sẽ tự động đối chiếu và sửa lại phần bảng/header của DRI cho khớp.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import os
 import platform
 import tempfile
 import uuid
-from dataclasses import dataclass, field
 
 from .constants import (
     BACKUP_HEADER_OFFSET,
@@ -48,9 +50,9 @@ from .structs import (
 
 
 def _read_machine_guid_windows() -> str | None:
-    """Đọc MachineGuid trong Registry của Windows (nếu có)."""
+    """Đọc MachineGuid từ Windows Registry; trả về None nếu không truy cập được."""
     try:
-        import winreg  # chỉ tồn tại trên Windows
+        import winreg  # Chỉ khả dụng trên hệ điều hành Windows
 
         key_path = r"SOFTWARE\Microsoft\Cryptography"
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path) as key:
@@ -63,7 +65,7 @@ def _read_machine_guid_windows() -> str | None:
 
 
 def _read_machine_id_linux() -> str | None:
-    """Đọc machine-id của Linux từ /etc/machine-id hoặc /var/lib/dbus/machine-id."""
+    """Đọc machine-id trên Linux từ /etc/machine-id hoặc /var/lib/dbus/machine-id."""
     for path in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
         try:
             with open(path, "r", encoding="utf-8") as f:
@@ -76,11 +78,11 @@ def _read_machine_id_linux() -> str | None:
 
 
 def get_machine_id_hash() -> bytes:
-    """Tính mã nhận diện máy 32 byte (SHA-256) phục vụ chức năng B/9.
+    """Tính mã nhận diện máy 32 byte (SHA-256) phục vụ ràng buộc máy tạo volume (chức năng B/9).
 
-    Ưu tiên định danh hệ điều hành (MachineGuid trên Windows, machine-id trên Linux).
-    Nếu môi trường hạn chế không đọc được (ví dụ container tối giản), dùng dự phòng
-    từ địa chỉ MAC (uuid.getnode) và tên máy (platform.node).
+    Ưu tiên định danh chuẩn của hệ điều hành (MachineGuid trên Windows, machine-id trên Linux).
+    Nếu chạy trong môi trường hạn chế (ví dụ container tối giản), dùng dự phòng
+    từ tên hệ điều hành, tên host và địa chỉ MAC (uuid.getnode).
     """
     system = platform.system()
     raw_id: str | None = None
@@ -96,7 +98,7 @@ def get_machine_id_hash() -> bytes:
 
 
 def _atomic_write(path: str, data: bytes) -> None:
-    """Ghi đè file an toàn bằng cách ghi file tạm cùng thư mục rồi đổi tên nguyên tử."""
+    """Ghi đè file an toàn: ghi ra file tạm cùng thư mục, fsync rồi os.replace."""
     abs_path = os.path.abspath(path)
     parent = os.path.dirname(abs_path) or "."
     fd, tmp_path = tempfile.mkstemp(prefix=".myfs_", suffix=".tmp", dir=parent)
@@ -117,7 +119,7 @@ def _atomic_write(path: str, data: bytes) -> None:
 
 @dataclass
 class Volume:
-    """Trạng thái của một volume đang mở (giữ trong bộ nhớ)."""
+    """Đại diện cho một volume MyFS đang mở và trạng thái đồng bộ trong bộ nhớ."""
 
     dri_path: str
     usb_path: str
@@ -130,7 +132,7 @@ class Volume:
     machine_id_hash: bytes = field(default_factory=lambda: bytes(32), repr=False)
 
     def sync_dri_tables(self) -> None:
-        """Ghi lại bảng mục công khai và bản sao bảng mục công khai xuống file DRI."""
+        """Ghi bảng công khai hiện tại xuống cả vùng chính và vùng bản sao trong file DRI."""
         table_bytes = pack_public_table(self.public_entries)
         with open(self.dri_path, "r+b") as f:
             f.seek(PUBLIC_TABLE_OFFSET)
@@ -141,7 +143,7 @@ class Volume:
             os.fsync(f.fileno())
 
     def save_usb(self) -> None:
-        """Mã hóa lại vùng nhạy cảm bằng khóa volume với nonce MỚI rồi ghi file USB."""
+        """Mã hóa lại toàn bộ metadata nhạy cảm bằng khóa volume với nonce mới rồi ghi USB."""
         if not self.volume_key:
             raise MyFSError("Volume chưa có khóa mở để lưu USB")
         header_hash = sha256(self.header.pack())
@@ -160,7 +162,7 @@ class Volume:
         _atomic_write(self.usb_path, usb_bytes)
 
     def close(self) -> None:
-        """Xóa khóa khỏi đối tượng Volume khi kết thúc phiên làm việc."""
+        """Xóa tham chiếu khóa volume khỏi bộ nhớ khi kết thúc phiên làm việc."""
         self.volume_key = b""
 
 
@@ -171,10 +173,14 @@ def create_volume(
     kdf: KdfParams = DEFAULT_PBKDF2,
     machine_id_hash: bytes | None = None,
 ) -> None:
-    """Tạo volume rỗng: ghi DRI (header, 127 mục trống, bản sao) và file USB.
+    """Tạo cặp file MyFS.DRI và MyFS.USB rỗng mới (chức năng 1 và 2 của đề).
 
-    Các bước: sinh volume_id/salt -> derive_keys -> tính password_check ->
-    ghi DRI -> tính header_hash -> mã hóa với IV mới và ghi USB. (Chức năng 1 và 2 của đề)
+    Quy trình:
+      1. Sinh ngẫu nhiên volume_id (16 byte) và volume_salt (16 byte).
+      2. Dẫn xuất khóa volume và giá trị kiểm tra mật khẩu (password_check).
+      3. Tính mã nhận diện máy tạo volume.
+      4. Đóng gói Header + 127 PublicEntry trống (kèm bản sao) rồi ghi DRI.
+      5. Tính header_hash, đóng gói 127 FullEntry trống, mã hóa với nonce mới và ghi USB.
     """
     if not volume_password:
         raise ValueError("Mật khẩu volume không được để trống")
@@ -183,7 +189,7 @@ def create_volume(
     volume_id = random_bytes(16)
     volume_salt = random_bytes(SALT_SIZE)
 
-    # 2. Sinh khóa volume và giá trị kiểm tra mật khẩu (không lưu mật khẩu và khóa)
+    # 2. Sinh khóa volume và giá trị kiểm tra mật khẩu (không bao giờ lưu mật khẩu/khóa)
     volume_key, password_check = derive_keys(volume_password, volume_salt, kdf)
 
     # 3. Tính mã nhận diện máy tạo volume
@@ -229,7 +235,7 @@ def create_volume(
 
 
 def _try_unpack_header(raw: bytes) -> tuple[Header | None, FormatError | None]:
-    """Thử giải mã header 512 byte, trả về (Header, None) hoặc (None, lỗi)."""
+    """Thử giải mã header 512 byte; trả về (Header, None) hoặc (None, FormatError)."""
     try:
         return Header.unpack(raw), None
     except FormatError as exc:
@@ -237,7 +243,7 @@ def _try_unpack_header(raw: bytes) -> tuple[Header | None, FormatError | None]:
 
 
 def _derive_and_check_password(header: Header, volume_password: str) -> bytes | None:
-    """Sinh khóa từ mật khẩu và đối chiếu với password_check trong header."""
+    """Dẫn xuất khóa từ mật khẩu theo tham số trong header và đối chiếu password_check."""
     params = KdfParams(
         kdf_id=header.kdf_id,
         param1=header.kdf_param1,
@@ -257,18 +263,21 @@ def open_volume(
     verify_machine: bool = False,
     machine_id_hash: bytes | None = None,
 ) -> Volume:
-    """Mở volume: kiểm tra magic, mật khẩu, giải mã USB, kiểm tra chéo DRI-USB.
+    """Mở volume: kiểm tra định dạng, xác thực mật khẩu, giải mã USB và đối chiếu DRI-USB.
 
-    Sai mật khẩu -> WrongPasswordError. Thẻ GCM hoặc hash sai -> IntegrityError.
-    Không đúng máy đã tạo (khi verify_machine=True) -> MyFSError.
-    Nếu lệch giữa DRI và USB: bản USB thắng, sửa lại DRI (và khôi phục header từ bản sao nếu hỏng).
+    Hành vi xử lý lỗi và tự phục hồi:
+      - Sai mật khẩu -> WrongPasswordError.
+      - Thẻ GCM hoặc hash/volume_id sai -> IntegrityError.
+      - Khác máy tạo (khi verify_machine=True) -> MyFSError.
+      - Nếu header chính bị hỏng nhưng bản sao khớp header_hash trong USB -> tự phục hồi header chính.
+      - Nếu bảng công khai DRI lệch so với USB -> bản USB thắng và tự sửa lại bảng DRI.
     """
     if not os.path.isfile(dri_path):
         raise MyFSError(f"Không tìm thấy file DRI: {dri_path}")
     if not os.path.isfile(usb_path):
         raise MyFSError(f"Không tìm thấy file USB: {usb_path}")
 
-    # 1. Đọc vùng đầu DRI (header + bảng công khai + bản sao của cả hai)
+    # 1. Đọc vùng đầu DRI (header chính + bảng chính + bản sao của cả hai)
     with open(dri_path, "rb") as f:
         dri_head_region = f.read(DATA_REGION_OFFSET)
     if len(dri_head_region) < DATA_REGION_OFFSET:
@@ -300,12 +309,12 @@ def open_volume(
     iv16 = usb_bytes[USB_MAGIC_SIZE : USB_MAGIC_SIZE + USB_IV_SIZE]
     usb_blob = usb_bytes[USB_MAGIC_SIZE + USB_IV_SIZE :]
 
-    # 3. Kiểm tra mật khẩu volume (ưu tiên header chính; nếu hỏng salt/check thì thử bản sao)
+    # 3. Kiểm tra mật khẩu volume (ưu tiên header chính; nếu hỏng thì thử bản sao)
     vol_key: bytes | None = None
     if primary_hdr is not None:
         vol_key = _derive_and_check_password(primary_hdr, volume_password)
     if vol_key is None and backup_hdr is not None:
-        # Chỉ tính KDF lại nếu bản sao có thông số khác bản chính
+        # Chỉ tính KDF lại nếu bản sao khác bản chính để tránh tốn thời gian thừa
         if primary_hdr is None or raw_backup_hdr != raw_primary_hdr:
             vol_key = _derive_and_check_password(backup_hdr, volume_password)
 
@@ -316,7 +325,7 @@ def open_volume(
     usb_plain = decrypt(vol_key, iv16, usb_blob)
     inner, full_entries = unpack_usb_plain(usb_plain)
 
-    # 5. Kiểm tra chéo header_hash và volume_id; khôi phục header nếu bản chính hỏng
+    # 5. Kiểm tra chéo header_hash và volume_id; khôi phục header nếu 1 trong 2 bản bị hỏng
     need_repair_primary_hdr = False
     need_repair_backup_hdr = False
 
@@ -328,7 +337,7 @@ def open_volume(
         active_hdr = backup_hdr
         need_repair_primary_hdr = True
     else:
-        # Phân biệt lỗi nhầm cặp DRI-USB với lỗi sửa header
+        # Phân biệt lỗi nhầm cặp DRI-USB với lỗi cả 2 bản header bị sửa
         candidate = primary_hdr or backup_hdr
         assert candidate is not None
         if not check_equal(candidate.volume_id, inner.volume_id):

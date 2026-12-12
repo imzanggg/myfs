@@ -1,6 +1,6 @@
-"""Giao diện dòng lệnh của MyFS.
+"""Giao diện dòng lệnh (CLI) của hệ tập tin MyFS.
 
-Ví dụ:
+Ví dụ sử dụng:
     python -m myfs create --dri MyFS.DRI --usb MyFS.USB
     python -m myfs list   --dri MyFS.DRI --usb MyFS.USB
     python -m myfs list   --dri MyFS.DRI --usb MyFS.USB --deleted
@@ -43,7 +43,7 @@ _MODE_LABELS = {
 
 
 def _format_size(num_bytes: int) -> str:
-    """Định dạng kích thước file sang chuỗi dễ đọc (B / KB / MB)."""
+    """Định dạng kích thước byte thành chuỗi dễ đọc (B / KB / MB)."""
     if num_bytes < 1024:
         return f"{num_bytes} B"
     if num_bytes < 1024 * 1024:
@@ -52,7 +52,7 @@ def _format_size(num_bytes: int) -> str:
 
 
 def _format_ns(timestamp_ns: int) -> str:
-    """Chuyển thời gian nanosecond từ Unix epoch sang YYYY-MM-DD HH:MM:SS."""
+    """Chuyển thời gian nanosecond từ Unix epoch sang chuỗi YYYY-MM-DD HH:MM:SS."""
     if timestamp_ns <= 0:
         return "-"
     try:
@@ -62,7 +62,7 @@ def _format_ns(timestamp_ns: int) -> str:
 
 
 def _prompt_new_password(prompt: str, confirm_prompt: str) -> str:
-    """Đọc mật khẩu mới qua getpass và yêu cầu nhập lại để xác nhận."""
+    """Đọc mật khẩu mới qua getpass (ẩn ký tự) và yêu cầu nhập lại để xác nhận."""
     pw1 = getpass.getpass(prompt)
     if not pw1:
         raise ValueError("Mật khẩu không được để trống")
@@ -73,7 +73,7 @@ def _prompt_new_password(prompt: str, confirm_prompt: str) -> str:
 
 
 def _confirm_reuse_deleted(index: int, deleted_name: str) -> bool:
-    """Hỏi xác nhận người dùng khi volume hết mục trống và cần dùng lại mục đã xóa."""
+    """Hỏi người dùng có đồng ý ghi đè vào mục đã xóa khi volume hết mục trống hay không."""
     ans = input(
         f"Volume đã hết mục trống. Dùng lại mục #{index} (đã xóa: {deleted_name})? [y/N]: "
     ).strip().lower()
@@ -81,7 +81,7 @@ def _confirm_reuse_deleted(index: int, deleted_name: str) -> bool:
 
 
 def _confirm_permanent_delete(index: int, name: str) -> bool:
-    """Hỏi xác nhận trước khi xóa vĩnh viễn vì thao tác này không thể hoàn tác."""
+    """Hỏi xác nhận trước khi xóa vĩnh viễn vì dữ liệu sẽ bị ghi đè không thể phục hồi."""
     label = f" ({name})" if name else ""
     ans = input(
         f"XÓA VĨNH VIỄN mục #{index}{label}: dữ liệu sẽ bị ghi đè và KHÔNG thể phục hồi. "
@@ -91,7 +91,7 @@ def _confirm_permanent_delete(index: int, name: str) -> bool:
 
 
 def _ask_export_conflict(existing_path: str) -> str:
-    """Hỏi người dùng khi file đích khi export đã tồn tại."""
+    """Hỏi người dùng chọn ghi đè, đổi tên hay hủy khi file đích đã tồn tại."""
     while True:
         ans = input(
             f"File đã tồn tại: {existing_path}\n"
@@ -107,7 +107,7 @@ def _ask_export_conflict(existing_path: str) -> str:
 
 
 def _ask_hash_mismatch(expected_hash: bytes, actual_hash: bytes) -> bool:
-    """Cảnh báo khi SHA-256 của dữ liệu export không khớp content_hash."""
+    """Cảnh báo khi SHA-256 khi export không khớp metadata và hỏi có tiếp tục xuất không."""
     print(
         "[CẢNH BÁO] SHA-256 nội dung không khớp metadata trong USB!\n"
         f"  Kỳ vọng: {expected_hash.hex()}\n"
@@ -119,12 +119,13 @@ def _ask_hash_mismatch(expected_hash: bytes, actual_hash: bytes) -> bool:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    """Xây dựng bộ phân tích tham số dòng lệnh cho MyFS."""
+    """Khởi tạo cây phân tích tham số dòng lệnh và các lệnh con của MyFS."""
     parser = argparse.ArgumentParser(prog="myfs", description="MyFS - hệ tập tin thu nhỏ có mã hóa")
     parser.add_argument("--version", action="version", version=f"myfs {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     def add_volume_args(p: argparse.ArgumentParser) -> None:
+        """Gắn cặp tham số --dri và --usb dùng chung cho mọi lệnh con."""
         p.add_argument("--dri", default=DEFAULT_DRI_NAME, help="đường dẫn file MyFS.DRI")
         p.add_argument("--usb", default=DEFAULT_USB_NAME, help="đường dẫn file USB (metadata)")
 
@@ -202,7 +203,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
 
 
 def _print_file_table(items: list[dict]) -> None:
-    """In bảng danh sách file (dùng chung cho list và list --deleted)."""
+    """In bảng thông tin tập tin định dạng cột (dùng chung cho list và list --deleted)."""
     print(
         f"{'STT':>3}  {'Tên file':<28}  {'Kích thước':>10}  {'Bảo vệ':<20}  {'Ngày sửa':<19}  Đường dẫn gốc"
     )
@@ -220,7 +221,7 @@ def _print_file_table(items: list[dict]) -> None:
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
-    """Thực thi lệnh list: mở volume và liệt kê các tập tin đang dùng (hoặc đã xóa nếu --deleted)."""
+    """Thực thi lệnh list: mở volume và liệt kê các tập tin đang dùng hoặc đã xóa (--deleted)."""
     pw = getpass.getpass("Nhập mật khẩu volume: ")
     vol = open_volume(args.dri, args.usb, pw)
     try:
@@ -239,7 +240,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
 
 
 def _cmd_import(args: argparse.Namespace) -> int:
-    """Thực thi lệnh import: mở volume và đưa file ngoài vào MyFS."""
+    """Thực thi lệnh import: mở volume và đưa tập tin từ máy vào MyFS."""
     if not os.path.isfile(args.path):
         raise FileNotFoundError(f"Không tìm thấy tập tin nguồn: {args.path}")
 
@@ -269,7 +270,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
 
 
 def _cmd_export(args: argparse.Namespace) -> int:
-    """Thực thi lệnh export: mở volume và xuất file từ MyFS ra ngoài."""
+    """Thực thi lệnh export: mở volume và xuất tập tin từ MyFS ra ngoài."""
     vol_pw = getpass.getpass("Nhập mật khẩu volume: ")
     vol = open_volume(args.dri, args.usb, vol_pw)
     try:
@@ -294,7 +295,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
 
 
 def _cmd_set_password(args: argparse.Namespace) -> int:
-    """Thực thi lệnh set-password: đặt hoặc đổi mật khẩu riêng cho 1 file."""
+    """Thực thi lệnh set-password: đặt mới hoặc thay đổi mật khẩu riêng của 1 tập tin."""
     vol_pw = getpass.getpass("Nhập mật khẩu volume: ")
     vol = open_volume(args.dri, args.usb, vol_pw)
     try:
@@ -320,7 +321,7 @@ def _cmd_set_password(args: argparse.Namespace) -> int:
 
 
 def _cmd_delete(args: argparse.Namespace) -> int:
-    """Thực thi lệnh delete: xóa thường (phục hồi được) hoặc xóa vĩnh viễn với --permanent."""
+    """Thực thi lệnh delete: xóa thường (mặc định) hoặc xóa vĩnh viễn (--permanent)."""
     vol_pw = getpass.getpass("Nhập mật khẩu volume: ")
     vol = open_volume(args.dri, args.usb, vol_pw)
     try:
@@ -352,7 +353,7 @@ def _cmd_delete(args: argparse.Namespace) -> int:
 
 
 def _cmd_recover(args: argparse.Namespace) -> int:
-    """Thực thi lệnh recover: phục hồi file đã xóa thường nếu dữ liệu còn nguyên."""
+    """Thực thi lệnh recover: phục hồi một tập tin đã xóa thường nếu dữ liệu còn nguyên vẹn."""
     vol_pw = getpass.getpass("Nhập mật khẩu volume: ")
     vol = open_volume(args.dri, args.usb, vol_pw)
     try:
@@ -369,7 +370,7 @@ def _cmd_recover(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Điểm vào chính của CLI MyFS."""
+    """Điểm vào chính của CLI MyFS: phân tích tham số, điều phối handler và xử lý lỗi."""
     args = _build_parser().parse_args(argv)
     try:
         handlers = {
@@ -388,3 +389,7 @@ def main(argv: list[str] | None = None) -> int:
     except (MyFSError, ValueError, OSError) as exc:
         print(f"Lỗi: {exc}", file=sys.stderr)
         return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
