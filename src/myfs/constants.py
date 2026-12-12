@@ -1,7 +1,6 @@
 """Hằng số của định dạng MyFS.
 
-Mọi con số ở đây lấy từ tài liệu thiết kế (mục 3 và 4). Nếu đổi bố cục
-thì phải sửa tài liệu thiết kế cho khớp.
+Mọi con số ở đây lấy từ tài liệu thiết kế (mục 3 và 4).
 """
 
 # --- Nhận dạng ---------------------------------------------------------

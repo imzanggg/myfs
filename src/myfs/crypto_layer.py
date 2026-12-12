@@ -43,7 +43,7 @@ class KdfParams:
     param3: int = 0      # Argon2id: độ song song p
 
 
-# Mặc định theo khuyến nghị OWASP (nên đối chiếu lại trước khi nộp báo cáo):
+# Mặc định theo khuyến nghị OWASP:
 #   PBKDF2-HMAC-SHA256 >= 600.000 vòng; Argon2id tối thiểu m=19 MiB, t=2, p=1.
 DEFAULT_PBKDF2 = KdfParams(KDF_PBKDF2, 600_000)
 DEFAULT_ARGON2ID = KdfParams(KDF_ARGON2ID, 3, 64 * 1024, 1)   # t=3, m=64 MiB, p=1
