@@ -1,9 +1,9 @@
-"""Các thao tác trên volume đang mở (tài liệu thiết kế, mục 6.3, 6.4, 6.8).
+"""Các thao tác chính trên volume đang mở (tài liệu thiết kế, mục 6.3, 6.4, 6.8).
 
 - list_files: liệt kê các tập tin đang dùng (chức năng B/3).
-- import_file: đưa tập tin từ ngoài vào MyFS, giữ thuộc tính và đường dẫn gốc (B/6).
-- export_file: xuất tập tin từ MyFS ra ngoài, kiểm tra SHA-256 và khôi phục thuộc tính (B/6).
-- set_file_password: đặt/đổi mật khẩu riêng cho tập tin và mã hóa lại (B/4, B/5).
+- import_file: đưa tập tin từ ngoài vào MyFS, giữ nguyên thuộc tính và đường dẫn gốc (B/6).
+- export_file: xuất tập tin từ MyFS ra ngoài, xác thực SHA-256 và khôi phục thuộc tính (B/6).
+- set_file_password: đặt hoặc đổi mật khẩu riêng cho tập tin và mã hóa lại hoàn toàn (B/4, B/5).
 """
 from __future__ import annotations
 
@@ -42,17 +42,17 @@ from .crypto_layer import (
     strip_padding,
 )
 from .errors import FormatError, IntegrityError, LimitError, MyFSError, WrongPasswordError
-from .structs import FullEntry, PublicEntry, ZERO16, ZERO32, align_up
+from .structs import ZERO16, ZERO32, FullEntry, PublicEntry, align_up
 from .volume import Volume
 
-_CHUNK_SIZE = 4 * 1024 * 1024  # 4 MiB cho đọc/ghi/xóa theo luồng để tiết kiệm RAM
-_WIPE_CHUNK_SIZE = 1 * 1024 * 1024
+_CHUNK_SIZE = 4 * 1024 * 1024       # 4 MiB cho đọc/ghi file lớn theo luồng để tiết kiệm RAM
+_WIPE_CHUNK_SIZE = 1 * 1024 * 1024  # 1 MiB cho mỗi lần ghi đè ngẫu nhiên khối dữ liệu cũ
 # Các cờ thuộc tính Windows an toàn khi khôi phục (ReadOnly, Hidden, System, Archive, NotContentIndexed)
 _WIN_RESTORE_ATTR_MASK = 0x0001 | 0x0002 | 0x0004 | 0x0020 | 0x2000
 
 
 def _volume_kdf(volume: Volume) -> KdfParams:
-    """Lấy thông số KDF đang lưu trong header của volume."""
+    """Trích xuất cấu hình KDF đang lưu trong header của volume."""
     return KdfParams(
         kdf_id=volume.header.kdf_id,
         param1=volume.header.kdf_param1,
@@ -62,13 +62,13 @@ def _volume_kdf(volume: Volume) -> KdfParams:
 
 
 def _require_open_volume(volume: Volume) -> None:
-    """Đảm bảo volume vẫn đang mở và còn khóa volume trong bộ nhớ."""
+    """Kiểm tra volume còn đang mở và giữ volume_key trong bộ nhớ."""
     if not volume.volume_key:
         raise MyFSError("Volume đã đóng hoặc chưa được mở")
 
 
 def _validate_used_entry(volume: Volume, index: int) -> FullEntry:
-    """Kiểm tra chỉ số hợp lệ và mục đang ở trạng thái STATE_USED."""
+    """Xác nhận chỉ số hợp lệ (0..126) và mục đó đang ở trạng thái STATE_USED."""
     if not (0 <= index < MAX_FILES):
         raise MyFSError(f"Chỉ số mục không hợp lệ: {index} (hợp lệ: 0..{MAX_FILES - 1})")
     entry = volume.full_entries[index]
@@ -78,7 +78,7 @@ def _validate_used_entry(volume: Volume, index: int) -> FullEntry:
 
 
 def _next_data_offset(volume: Volume) -> int:
-    """Tính offset nối đuôi (tính từ DATA_REGION_OFFSET, căn 512 byte) trong DRI."""
+    """Tính offset nối đuôi tiếp theo (tính từ DATA_REGION_OFFSET, căn bội số 512 byte) trong DRI."""
     if not os.path.isfile(volume.dri_path):
         raise MyFSError(f"Không tìm thấy file DRI: {volume.dri_path}")
     dri_size = os.path.getsize(volume.dri_path)
@@ -103,7 +103,7 @@ def _next_data_offset(volume: Volume) -> int:
 
 
 def _write_data_block_to_dri(dri_path: str, data_offset: int, payload: bytes) -> None:
-    """Ghi khối dữ liệu và đệm 0 cho tròn bội số 512 byte vào DRI rồi fsync."""
+    """Ghi khối dữ liệu payload tại data_offset và đệm byte 0 cho tròn bội số 512 byte, rồi fsync."""
     abs_offset = DATA_REGION_OFFSET + data_offset
     padded_len = align_up(len(payload), BLOCK_ALIGN)
     pad_len = padded_len - len(payload)
@@ -124,7 +124,7 @@ def _stream_plain_to_dri_and_hash(
     data_offset: int,
     expected_size: int,
 ) -> bytes:
-    """Ghi thẳng file chế độ 0 theo từng chunk vào DRI, đồng thời tính SHA-256."""
+    """Ghi thẳng file chế độ 0 theo từng chunk vào DRI để tiết kiệm RAM, đồng thời tính SHA-256."""
     abs_offset = DATA_REGION_OFFSET + data_offset
     padded_len = align_up(expected_size, BLOCK_ALIGN)
     pad_len = padded_len - expected_size
@@ -158,7 +158,10 @@ def _secure_erase_old_block(
     data_offset: int,
     stored_size: int,
 ) -> None:
-    """Ghi đè ngẫu nhiên khối dữ liệu cũ trong DRI sau khi khối mới đã an toàn."""
+    """Ghi đè dữ liệu ngẫu nhiên lên khối cũ trong DRI sau khi khối mới đã được lưu an toàn.
+
+    Bỏ qua nếu khối cũ có vùng chồng lấn với mục khác (không phải skip_index) đang dùng/đã xóa.
+    """
     if stored_size <= 0 or not os.path.isfile(volume.dri_path):
         return
     erase_len = align_up(stored_size, BLOCK_ALIGN)
@@ -191,7 +194,7 @@ def _secure_erase_old_block(
 
 
 def _read_dri_block(dri_path: str, data_offset: int, stored_size: int) -> bytes:
-    """Đọc đúng stored_size byte của một khối trong vùng dữ liệu DRI."""
+    """Đọc chính xác stored_size byte của một khối dữ liệu từ file DRI."""
     if data_offset < 0 or stored_size < 0:
         raise IntegrityError("Vị trí hoặc kích thước khối dữ liệu không hợp lệ")
     if not os.path.isfile(dri_path):
@@ -200,7 +203,9 @@ def _read_dri_block(dri_path: str, data_offset: int, stored_size: int) -> bytes:
     dri_size = os.path.getsize(dri_path)
     abs_start = DATA_REGION_OFFSET + data_offset
     if abs_start + stored_size > dri_size:
-        raise IntegrityError("Khối dữ liệu vượt quá kích thước file DRI (file bị hỏng hoặc bị cắt)")
+        raise IntegrityError(
+            "Khối dữ liệu vượt quá kích thước file DRI (file bị hỏng hoặc bị cắt)"
+        )
 
     with open(dri_path, "rb") as f:
         f.seek(abs_start)
@@ -211,7 +216,7 @@ def _read_dri_block(dri_path: str, data_offset: int, stored_size: int) -> bytes:
 
 
 def _unique_path(directory: str, filename: str) -> str:
-    """Sinh tên file không trùng dạng 'ten (1).ext' trong directory."""
+    """Sinh đường dẫn mới không trùng tên theo dạng 'ten (1).ext' trong directory."""
     stem, ext = os.path.splitext(filename)
     counter = 1
     while True:
@@ -226,7 +231,7 @@ def _resolve_output_path(
     file_name: str,
     on_conflict: str | Callable[[str], str],
 ) -> str:
-    """Xác định đường dẫn xuất cuối cùng và xử lý nếu file đã tồn tại."""
+    """Xác định đường dẫn file xuất ra và xử lý xung đột nếu file đích đã tồn tại."""
     candidate = os.path.join(target_dir, file_name)
     if not os.path.exists(candidate):
         return candidate
@@ -244,7 +249,7 @@ def _resolve_output_path(
 
 
 def _restore_metadata(out_path: str, entry: FullEntry) -> None:
-    """Khôi phục thời gian và thuộc tính gốc cho file vừa export (best-effort)."""
+    """Khôi phục dấu thời gian (atime/mtime) và thuộc tính hệ thống gốc (best-effort)."""
     if entry.accessed_time > 0 and entry.modified_time > 0:
         try:
             os.utime(out_path, ns=(entry.accessed_time, entry.modified_time))
@@ -270,7 +275,7 @@ def _restore_metadata(out_path: str, entry: FullEntry) -> None:
 
 
 def _write_temp_and_replace(target_dir: str, out_path: str, data: bytes) -> None:
-    """Ghi dữ liệu ra file tạm trong target_dir rồi đổi tên nguyên tử sang out_path."""
+    """Ghi dữ liệu ra file tạm trong target_dir, fsync rồi đổi tên nguyên tử sang out_path."""
     fd, tmp_path = tempfile.mkstemp(prefix=".myfs_exp_", suffix=".tmp", dir=target_dir)
     try:
         with os.fdopen(fd, "wb") as f:
@@ -288,8 +293,7 @@ def _write_temp_and_replace(target_dir: str, out_path: str, data: bytes) -> None
 
 
 def list_files(volume: Volume) -> list[dict]:
-    """Liệt kê các file đang dùng: chỉ số, tên, kích thước gốc, chế độ bảo vệ,
-    đường dẫn gốc, thời gian. (Chức năng 3 của đề)"""
+    """Liệt kê tất cả các tập tin đang dùng (STATE_USED) trong volume (chức năng B/3)."""
     result: list[dict] = []
     for index, entry in enumerate(volume.full_entries):
         if entry.state != STATE_USED:
@@ -320,9 +324,14 @@ def import_file(
     confirm_reuse_deleted: Callable[[int, str], bool] | None = None,
     allow_reuse_deleted: bool = False,
 ) -> int:
-    """Đưa file ngoài vào MyFS, trả về chỉ số mục. Lưu thuộc tính và đường dẫn gốc.
+    """Đưa tập tin từ bên ngoài vào MyFS, trả về chỉ số mục được cấp phát (chức năng B/6).
 
-    File > 100MB dùng chế độ 0. File > 1000MB thì từ chối. (Chức năng 6 của đề)
+    Quy tắc bảo vệ và giới hạn:
+      - File > 1000MB bị từ chối (LimitError).
+      - File > 100MB tự động chuyển sang chế độ 0 (không mã hóa).
+      - Ưu tiên dùng mục STATE_EMPTY; chỉ dùng lại mục STATE_DELETED khi hết mục trống
+        và được xác nhận qua confirm_reuse_deleted hoặc allow_reuse_deleted=True.
+      - Thứ tự ghi an toàn: khối dữ liệu DRI -> bảng DRI -> file USB cuối cùng.
     """
     _require_open_volume(volume)
 
@@ -456,7 +465,10 @@ def export_file(
     confirm_hash_mismatch: Callable[[bytes, bytes], bool] | None = None,
     ignore_hash_mismatch: bool = False,
 ) -> str:
-    """Đưa file ra ngoài, kiểm tra hash, khôi phục thuộc tính. Trả về đường dẫn đã ghi."""
+    """Xuất tập tin từ MyFS ra ngoài, kiểm tra SHA-256 và khôi phục thuộc tính gốc.
+
+    Trả về đường dẫn đầy đủ của tập tin đã được xuất ra đĩa.
+    """
     _require_open_volume(volume)
     entry = _validate_used_entry(volume, index)
 
@@ -471,7 +483,7 @@ def export_file(
         if not os.path.isdir(target_dir):
             os.makedirs(target_dir, exist_ok=True)
 
-    # Xác thực mật khẩu riêng của file trước khi đọc khối lớn từ DRI
+    # Xác thực mật khẩu riêng của file trước khi đọc khối dữ liệu từ DRI
     file_key: bytes | None = None
     if entry.protection_mode == MODE_FILE_KEY:
         if not file_password:
@@ -558,8 +570,11 @@ def set_file_password(
     new_password: str,
     old_password: str | None = None,
 ) -> None:
-    """Đặt hoặc đổi mật khẩu riêng cho một file (chuyển sang chế độ 2), mã hóa lại
-    nội dung với salt và nonce mới và đệm ngẫu nhiên mới. (Chức năng 4 và 5 của đề)"""
+    """Đặt hoặc đổi mật khẩu riêng cho 1 tập tin (chuyển sang chế độ 2, chức năng B/4 và B/5).
+
+    Tập tin được giải mã, kiểm tra SHA-256, rồi mã hóa lại với salt mới, khóa mới,
+    đệm ngẫu nhiên mới và nonce GCM mới tại vị trí nối đuôi mới trước khi ghi đè xóa khối cũ.
+    """
     _require_open_volume(volume)
     if not new_password:
         raise ValueError("Mật khẩu mới của tập tin không được để trống")
